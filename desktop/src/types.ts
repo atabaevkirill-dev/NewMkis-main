@@ -82,6 +82,26 @@ export interface ThermalSpot {
 /** How to read the numbers of the camera API: as it labels them, or as °C / °F regardless. */
 export type ThermalUnit = "camera" | "celsius" | "fahrenheit";
 
+/** What the schlieren picture shows: the background shift (its size or one component) or the plain change. */
+export type BosView = "magnitude" | "horizontal" | "vertical" | "difference";
+/** Reference picture of the background: captured once (classic BOS) or a running average of the last seconds. */
+export type BosReference = "fixed" | "running";
+
+/** Background-oriented schlieren: the thermal picture compared with a reference picture of the background. */
+export interface BosConfig {
+  enabled: boolean;
+  view: BosView;
+  reference: BosReference;
+  /** Full scale of the palette is 1/gain px of shift (`difference`: 32/gain brightness levels). */
+  gain: number;
+  /** Half-size of the square window the shift is solved over, px. */
+  window: number;
+  /** Frames averaged into the current picture against noise. */
+  average: number;
+  /** Opacity of the schlieren picture over the thermal one, 0.1…1. */
+  opacity: number;
+}
+
 export interface ThermalConfig {
   /** False-colour palette applied to the camera picture; `camera` shows it as the camera sends it. */
   palette: PaletteId;
@@ -94,6 +114,7 @@ export interface ThermalConfig {
   /** Marker following the coldest point of the frame. */
   coldSpot: boolean;
   unit: ThermalUnit;
+  bos: BosConfig;
 }
 
 /** Measuring parameters the thermal camera keeps; `null` where the camera has no such field. */

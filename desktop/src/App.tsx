@@ -7,7 +7,8 @@ import { discoverCameras, inTauri, loadConfig, onRangefinder, onRecordingState, 
 import { INITIAL_RANGEFINDER, SETTLE_MS, addFaults, addTarget, describeCode, formatMetres, mainTarget, rangeAnchor, rangeDisplay, rangeLabel, type RangeDisplay } from "./rangefinder";
 import { RangeReadout } from "./RangeReadout";
 import { RangeSight } from "./RangeSight";
-import { lensStep } from "./lens";
+import { lensStep, onLensSettled } from "./lens";
+import type { BosEvent } from "./bos";
 import { CameraDrawer } from "./CameraDrawer";
 import { MAX_TITLE_LENGTH, OFF_STATS, createDefaultConfig, listModules, moduleName } from "./config";
 import { PrintReport } from "./PrintReport";
@@ -36,6 +37,8 @@ const NOTCH_DELTA = 30;
 const NOTCH_PIXELS = 100;
 /** Divider released this close to an edge (percent of the stage): the squeezed camera is hidden. */
 const COLLAPSE_PERCENT = 12;
+/** After the thermal lens stops: time for the picture to settle before a new BOS reference. */
+const LENS_SETTLE_MS = 1500;
 
 /** Why a pane has no picture, shown under «НЕТ СИГНАЛА». */
 function noSignalReason(video: VideoStats): string {
@@ -51,8 +54,10 @@ function noSignalReason(video: VideoStats): string {
   }
 }
 
-const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, restartKey, video, onVideoStats, measure, onTarget, onThermalSpots, onThermal, hidden, alone, onView, range, sight }: {
+const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, restartKey, video, onVideoStats, measure, onTarget, onThermalSpots, onThermal, hidden, alone, onView, range, sight, bosCapture }: {
   camera: CameraConfig;
+  /** Changing it captures a new BOS reference (thermal pane in schlieren mode). */
+  bosCapture: number;
   /** Distance shown on the crosshair, or null. */
   range: RangeDisplay | null;
   /** Rangefinder sight replacing the reticles (with the distance built in), or null. */
@@ -86,6 +91,11 @@ const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, resta
   }, []);
   // CAM 02 is the thermal camera: palettes and temperatures belong to it.
   const thermal = camera.id === "camera2";
+  const onBos = useCallback((event: BosEvent) => {
+    if (event.kind === "capturing") indicate("BOS · СНИМАЮ ФОН…", 4000);
+    else if (event.kind === "ready") indicate("BOS · ФОН СНЯТ", 1500);
+    else indicate(`BOS · ${event.message}`, 5000);
+  }, [indicate]);
 
   // Native listener: React registers wheel as passive, so preventDefault (no page zoom) needs this.
   useEffect(() => {
@@ -128,7 +138,18 @@ const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, resta
       onPointerCancel={() => { rightMouseDown.current = false; }}
       onPointerLeave={() => { rightMouseDown.current = false; }}
     >
-      <VideoSurface camera={camera} active={streaming} restartKey={restartKey} onStats={onVideoStats} measure={measure} onTarget={onTarget} palette={thermal ? camera.thermal.palette : "camera"} />
+      <VideoSurface
+        camera={camera}
+        active={streaming}
+        restartKey={restartKey}
+        onStats={onVideoStats}
+        measure={measure}
+        onTarget={onTarget}
+        palette={thermal ? camera.thermal.palette : "camera"}
+        bos={thermal && camera.thermal.bos.enabled ? camera.thermal.bos : null}
+        bosCapture={bosCapture}
+        onBos={onBos}
+      />
       {video.live && !sight && <ReticleLayer reticles={camera.reticles} />}
       {video.live && !sight && range && <RangeReadout display={range} reticles={camera.reticles} />}
       {video.live && sight && <RangeSight sight={sight.sight} offset={sight.offset} display={sight.display} />}
@@ -465,6 +486,8 @@ export default function App() {
               const camera = latest.cameras.find((item) => item.id === id);
               const thermalCamera = camera && id === "camera2" ? camera : null;
               const filter = thermalCamera ? paletteFilter(thermalCamera.thermal.palette) : null;
+              const bosCanvas = thermalCamera?.thermal.bos.enabled ? document.querySelector<HTMLCanvasElement>(`canvas.bos-canvas[data-camera="${id}"]`) : null;
+              const bos = thermalCamera && bosCanvas ? { canvas: bosCanvas, opacity: thermalCamera.thermal.bos.opacity } : null;
               const thermal = thermalCamera && latest.recording.splitThermal ? { config: thermalCamera.thermal, readings: thermalReadingsRef.current[id] } : null;
               const overlay = latest.rangefinder.overlay;
               const shown = latest.recording.splitReticles && (overlay === "both" || overlay === id);
@@ -473,7 +496,7 @@ export default function App() {
               const sight = shown && camera && sightConfig.enabled && !latest.alignment.enabled ? { sight: sightConfig, offset: sightConfig.offsets[id], display } : null;
               const range = display && camera && !sight ? { display, ...rangeAnchor(camera.reticles) } : null;
               return canvas && camera
-                ? { canvas, filter, thermal, range, sight, flipX: camera.flipX, flipY: camera.flipY, reticles: latest.recording.splitReticles && !sight ? camera.reticles : null }
+                ? { canvas, filter, bos, thermal, range, sight, flipX: camera.flipX, flipY: camera.flipY, reticles: latest.recording.splitReticles && !sight ? camera.reticles : null }
                 : null;
             };
             // Same order as on screen: after a swap CAM 02 is on the left.
@@ -598,16 +621,36 @@ export default function App() {
     const { rangefinderIp: ip, rangefinderPort: port, rangefinder: settings } = configRef.current;
     rangefinderContinuous(ip, port, on, settings.frequencyHz, settings.continuousSeconds).catch((error) => notify(`${moduleName(configRef.current, "rangefinder")}: ${String(error)}`, "error"));
   }, [notify]);
+  /** Changing it captures a new BOS reference on the thermal pane. */
+  const [bosCapture, setBosCapture] = useState(0);
+  const bosTimer = useRef<number | null>(null);
+  /**
+   * A platform or lens move leaves the captured BOS reference behind: capture a new one once the
+   * picture has settled. A running reference follows by itself.
+   */
+  const recaptureBos = useCallback((delayMs: number) => {
+    const bos = configRef.current.cameras.find((camera) => camera.id === "camera2")?.thermal.bos;
+    if (!bos?.enabled || bos.reference !== "fixed") return;
+    if (bosTimer.current !== null) window.clearTimeout(bosTimer.current);
+    bosTimer.current = window.setTimeout(() => {
+      bosTimer.current = null;
+      setBosCapture((count) => count + 1);
+    }, delayMs);
+  }, []);
+  useEffect(() => onLensSettled((id) => {
+    if (id === "camera2") recaptureBos(LENS_SETTLE_MS);
+  }), [recaptureBos]);
   // A D-pad move the operator ended: range the new aim point once the platform has settled.
   const settleTimer = useRef<number | null>(null);
   const onJogReleased = useCallback(() => {
+    recaptureBos(SETTLE_MS);
     if (!configRef.current.rangefinder.rangeAfterJog) return;
     if (settleTimer.current !== null) window.clearTimeout(settleTimer.current);
     settleTimer.current = window.setTimeout(() => {
       settleTimer.current = null;
       rangeOnce();
     }, SETTLE_MS);
-  }, [rangeOnce]);
+  }, [rangeOnce, recaptureBos]);
   const jog = useJog(platformTarget, config.jog, notify, onJogReleased);
   /** СТОП and Esc: the platform, a rocking profile and continuous ranging. */
   const emergencyStop = useCallback(() => {
@@ -634,6 +677,12 @@ export default function App() {
       if (event.code === "KeyR" && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey && !typing) {
         event.preventDefault();
         rangeOnce();
+      }
+      // B: a new BOS reference while the thermal pane is in schlieren mode.
+      const bosOn = configRef.current.cameras.some((camera) => camera.id === "camera2" && camera.thermal.bos.enabled);
+      if (event.code === "KeyB" && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey && !typing && bosOn) {
+        event.preventDefault();
+        setBosCapture((count) => count + 1);
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
@@ -908,6 +957,7 @@ export default function App() {
       onView={setView}
       range={rangeFor(camera)}
       sight={sightFor(camera)}
+      bosCapture={camera.id === "camera2" ? bosCapture : 0}
     />
   );
   const drawerStream = (camera: CameraConfig) => ({
@@ -921,6 +971,7 @@ export default function App() {
     onPick: (item: FoundCamera) => void adoptCamera(camera.id, item),
     otherIp: config.cameras.find((item) => item.id !== camera.id)?.ip ?? "",
     thermal: thermalReadings[camera.id],
+    onBosCapture: () => setBosCapture((count) => count + 1),
   });
   const toggleDrawer = (id: Exclude<Drawer, null>) => setDrawer((current) => (current === id ? null : id));
   // Settings toggles, drawers and the view switch follow the panes: after a swap the camera shown on

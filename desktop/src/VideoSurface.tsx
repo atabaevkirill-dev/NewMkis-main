@@ -1,9 +1,10 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { COARSE_WIDTH, findBlob, refineCentroid, type TargetFix } from "./alignment";
 import { diagLog, inTauri, startCameraStream } from "./api";
+import type { BosEvent, BosRequest, BosResponse, BosSettings } from "./bos";
 import { OFF_STATS } from "./config";
-import { paletteFilter } from "./thermal";
-import type { CameraConfig, PaletteId, StreamEvent, VideoStats } from "./types";
+import { paletteFilter, paletteLut } from "./thermal";
+import type { BosConfig, CameraConfig, PaletteId, StreamEvent, VideoStats } from "./types";
 
 /**
  * Frames waiting in the decoder beyond this (~2 s) mean it truly cannot keep up: only then drop to the
@@ -23,7 +24,7 @@ const NO_SIGNAL_MS = 2000;
  * Renders one camera stream. Encoded H.264/H.265 frames arrive from the native RTSP client and are
  * decoded by WebCodecs (hardware decoder when available) straight onto the canvas.
  */
-export const VideoSurface = memo(function VideoSurface({ camera, active, restartKey, onStats, measure, onTarget, palette = "camera" }: {
+export const VideoSurface = memo(function VideoSurface({ camera, active, restartKey, onStats, measure, onTarget, palette = "camera", bos = null, bosCapture = 0, onBos }: {
   camera: CameraConfig;
   active: boolean;
   /** Changing it reopens the stream, e.g. after the password was changed. */
@@ -34,14 +35,99 @@ export const VideoSurface = memo(function VideoSurface({ camera, active, restart
   onTarget: (id: CameraConfig["id"], fix: TargetFix | null) => void;
   /** False-colour palette, applied as a CSS filter: the canvas pixels stay the camera's own for measuring. */
   palette?: PaletteId;
+  /** Schlieren picture (BOS) drawn over the video on its own canvas, or null. */
+  bos?: BosConfig | null;
+  /** Changing it captures a new BOS reference. */
+  bosCapture?: number;
+  onBos?: (event: BosEvent) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const bosCanvasRef = useRef<HTMLCanvasElement>(null);
+  /** Hands decoded frames to the schlieren worker while BOS is on. */
+  const bosRef = useRef<{ push: (frame: VideoFrame) => void; reset: () => void; clear: () => void } | null>(null);
+  const onBosRef = useRef(onBos);
+  onBosRef.current = onBos;
   const onStatsRef = useRef(onStats);
   onStatsRef.current = onStats;
   const onTargetRef = useRef(onTarget);
   onTargetRef.current = onTarget;
   const [marker, setMarker] = useState<{ left: number; top: number } | null>(null);
   const { id, ip, rtspPort, onvifPort, username, streamPath, streamAuto, flipX, flipY } = camera;
+  const lut = useMemo(() => paletteLut(palette), [palette]);
+  // Read by the worker feed for every frame, so a settings change never restarts BOS.
+  const bosSettingsRef = useRef<BosSettings | null>(null);
+  bosSettingsRef.current = bos ? { view: bos.view, reference: bos.reference, gain: bos.gain, window: bos.window, average: bos.average, lut, flipX, flipY } : null;
+  const bosOn = bos !== null;
+
+  // BOS: frames are copied to a worker that answers with the schlieren picture for the second canvas.
+  useEffect(() => {
+    const canvas = bosCanvasRef.current;
+    const context = canvas?.getContext("2d");
+    if (!bosOn || !active || !canvas || !context) return;
+    const report = (event: BosEvent) => onBosRef.current?.(event);
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL("./bosWorker.ts", import.meta.url), { type: "module" });
+    } catch (error) {
+      report({ kind: "error", message: String(error) });
+      return;
+    }
+    let busy = false;
+    let failed = false;
+    let capturing = false;
+    const clear = () => context.clearRect(0, 0, canvas.width, canvas.height);
+    const send = (message: BosRequest, transfer: Transferable[] = []) => worker.postMessage(message, transfer);
+    worker.onmessage = (event: MessageEvent<BosResponse>) => {
+      busy = false;
+      const answer = event.data;
+      if (answer.kind === "error") {
+        failed = true;
+        clear();
+        return report({ kind: "error", message: answer.message });
+      }
+      if (!answer.picture) {
+        // A reference is being captured: the plain picture shows meanwhile.
+        clear();
+        if (!capturing) report({ kind: "capturing" });
+        capturing = true;
+        return;
+      }
+      if (canvas.width !== answer.width || canvas.height !== answer.height) {
+        canvas.width = answer.width;
+        canvas.height = answer.height;
+      }
+      context.putImageData(new ImageData(answer.picture, answer.width, answer.height), 0, 0);
+      send({ kind: "recycle", picture: answer.picture }, [answer.picture.buffer]);
+      if (capturing) report({ kind: "ready" });
+      capturing = false;
+    };
+    worker.onerror = (event) => {
+      failed = true;
+      clear();
+      report({ kind: "error", message: event.message || "ошибка обработчика" });
+    };
+    bosRef.current = {
+      push: (frame) => {
+        const settings = bosSettingsRef.current;
+        // One frame at a time: the frames that arrive while the worker is busy are skipped.
+        if (busy || failed || !settings) return;
+        busy = true;
+        const copy = frame.clone();
+        send({ kind: "frame", frame: copy, settings }, [copy]);
+      },
+      reset: () => send({ kind: "reset" }),
+      clear,
+    };
+    return () => {
+      bosRef.current = null;
+      worker.terminate();
+      clear();
+    };
+  }, [bosOn, active]);
+
+  useEffect(() => {
+    if (bosCapture) bosRef.current?.reset();
+  }, [bosCapture]);
 
   // Alignment: ~5 times a second find the hot target and report its sub-pixel position.
   useEffect(() => {
@@ -95,7 +181,10 @@ export const VideoSurface = memo(function VideoSurface({ camera, active, restart
       report(OFF_STATS);
       return;
     }
-    const clear = () => context.clearRect(0, 0, canvas.width, canvas.height);
+    const clear = () => {
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      bosRef.current?.clear();
+    };
     if (typeof VideoDecoder === "undefined") {
       report({ ...OFF_STATS, state: "error", message: "WebCodecs недоступен в этом WebView" });
       return;
@@ -161,6 +250,7 @@ export const VideoSurface = memo(function VideoSurface({ camera, active, restart
                 canvas.height = frame.displayHeight;
               }
               context.drawImage(frame, 0, 0);
+              bosRef.current?.push(frame);
               frame.close();
               drawn += 1;
               output += 1;
@@ -265,6 +355,14 @@ export const VideoSurface = memo(function VideoSurface({ camera, active, restart
         data-camera={id}
         style={{ filter: paletteFilter(palette) ?? undefined, transform: flipX || flipY ? `scale(${flipX ? -1 : 1}, ${flipY ? -1 : 1})` : undefined }}
       />
+      {bosOn && (
+        <canvas
+          ref={bosCanvasRef}
+          className="bos-canvas"
+          data-camera={id}
+          style={{ opacity: bos.opacity, transform: flipX || flipY ? `scale(${flipX ? -1 : 1}, ${flipY ? -1 : 1})` : undefined }}
+        />
+      )}
       {marker && <i className="target-marker" style={{ left: marker.left, top: marker.top }} title="Найденная мишень" />}
     </>
   );

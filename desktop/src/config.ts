@@ -11,6 +11,7 @@ import type {
   ThermalConfig,
   VideoStats,
 } from "./types";
+import { BOS_LIMITS, BOS_REFERENCES, BOS_VIEWS } from "./bos";
 import { PALETTES, defaultThermal } from "./thermal";
 
 export const SCHEMA_VERSION = 4;
@@ -199,6 +200,15 @@ function normalizeThermal(defaults: ThermalConfig, stored: unknown): ThermalConf
     ...thermal,
     palette: PALETTES.some((palette) => palette.id === thermal.palette) ? thermal.palette : defaults.palette,
     unit: THERMAL_UNITS.includes(thermal.unit) ? thermal.unit : defaults.unit,
+    bos: {
+      ...thermal.bos,
+      view: BOS_VIEWS.some((view) => view.id === thermal.bos.view) ? thermal.bos.view : defaults.bos.view,
+      reference: BOS_REFERENCES.some((reference) => reference.id === thermal.bos.reference) ? thermal.bos.reference : defaults.bos.reference,
+      gain: Math.round(clamp(thermal.bos.gain, BOS_LIMITS.gain)),
+      window: Math.round(clamp(thermal.bos.window, BOS_LIMITS.window)),
+      average: Math.round(clamp(thermal.bos.average, BOS_LIMITS.average)),
+      opacity: clamp(thermal.bos.opacity, BOS_LIMITS.opacity),
+    },
     spots: defaults.spots.map((spot, index) => {
       const merged = mergeShape(spot, spots[index]);
       return { enabled: merged.enabled, x: clamp(merged.x, [0, 1]), y: clamp(merged.y, [0, 1]) };

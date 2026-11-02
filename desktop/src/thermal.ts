@@ -1,3 +1,4 @@
+import { bosScale, defaultBos } from "./bos";
 import type { PaletteId, ThermalConfig, ThermalReadings } from "./types";
 
 /**
@@ -35,6 +36,11 @@ export function paletteTable(id: PaletteId, count = 33): number[][] {
   });
 }
 
+/** The palette as 256 × [r, g, b] bytes, for the schlieren picture. */
+export function paletteLut(id: PaletteId): Uint8Array {
+  return Uint8Array.from(paletteTable(id, 256).flat(), (value) => Math.round(value * 255));
+}
+
 /** CSS gradient of the palette, cold at the start of `direction`. */
 export const paletteGradient = (id: PaletteId, direction = "to right") =>
   `linear-gradient(${direction}, ${paletteOf(id).stops.map(([position, color]) => `${color} ${position * 100}%`).join(", ")})`;
@@ -56,6 +62,7 @@ export function defaultThermal(enabled: boolean): ThermalConfig {
     hotSpot: enabled,
     coldSpot: false,
     unit: "camera",
+    bos: defaultBos(),
   };
 }
 
@@ -110,8 +117,10 @@ export function drawThermalOverlay(
     context.lineWidth = Math.max(1, k);
     context.strokeStyle = "rgba(255, 255, 255, 0.55)";
     context.strokeRect(left, barTop, 10 * k, barBottom - barTop);
-    label(formatTemperature(readings?.hot?.value), left, top + tall / 2, "#ffffff");
-    label(formatTemperature(readings?.cold?.value), left, bottom - tall / 2, "#ffffff");
+    // In BOS mode the scale belongs to the schlieren picture: its ends are shifts, not temperatures.
+    const ends = thermal.bos.enabled ? bosScale(thermal.bos) : { top: formatTemperature(readings?.hot?.value), bottom: formatTemperature(readings?.cold?.value) };
+    label(ends.top, left, top + tall / 2, "#ffffff");
+    label(ends.bottom, left, bottom - tall / 2, "#ffffff");
   }
   const at = (point: Point) => ({ px: x + point.x * width, py: y + point.y * height });
   const extreme = (point: { x: number; y: number; value: number | null } | null | undefined, color: string, text: string, sign: string) => {

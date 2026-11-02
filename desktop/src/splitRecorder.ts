@@ -33,6 +33,8 @@ export interface SplitSource {
   canvas: HTMLCanvasElement;
   /** Canvas `filter` that gives the picture the palette shown on screen, or null. */
   filter: string | null;
+  /** Schlieren picture drawn over the video as on screen (same size, camera orientation), or null. */
+  bos: { canvas: HTMLCanvasElement; opacity: number } | null;
   /** Mirroring shown on screen. */
   flipX: boolean;
   flipY: boolean;
@@ -115,6 +117,12 @@ export class SplitRecorder {
       context.translate(left + (source.flipX ? w : 0), top + (source.flipY ? h : 0));
       context.scale(source.flipX ? -1 : 1, source.flipY ? -1 : 1);
       context.drawImage(video, 0, 0, w, h);
+      // Empty while a reference is being captured: the plain picture shows, as on screen.
+      if (source.bos && source.bos.canvas.width === video.width && source.bos.canvas.height === video.height) {
+        context.filter = "none";
+        context.globalAlpha = source.bos.opacity;
+        context.drawImage(source.bos.canvas, 0, 0, w, h);
+      }
       context.restore();
       // Overlay settings are screen pixels over the displayed video: keep the same size relative to the picture.
       const rect = video.getBoundingClientRect();

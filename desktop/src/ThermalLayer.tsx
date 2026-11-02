@@ -1,10 +1,12 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, RefObject } from "react";
-import { Crosshair, RotateCcw } from "lucide-react";
+import { Crosshair, RefreshCw, RotateCcw } from "lucide-react";
 import { thermalMeasure, thermalParamsGet, thermalParamsSet } from "./api";
+import { BOS_LIMITS, BOS_REFERENCES, BOS_VIEWS, bosScale } from "./bos";
+import { clamp } from "./config";
 import { PALETTES, findExtremes, formatTemperature, paletteFilterId, paletteGradient, paletteTable, wantsExtremes, type Point } from "./thermal";
 import { NumberField, Toggle } from "./ui";
-import type { CameraConfig, MeasureParams, PaletteId, ThermalConfig, ThermalReadings, ThermalSpot, ThermalUnit } from "./types";
+import type { BosConfig, BosReference, BosView, CameraConfig, MeasureParams, PaletteId, ThermalConfig, ThermalReadings, ThermalSpot, ThermalUnit } from "./types";
 
 /** One poll asks the camera for every point (≈ 40–60 ms each on the stand camera). */
 const POLL_MS = 500;
@@ -183,13 +185,20 @@ export function ThermalLayer({ camera, frameWidth, frameHeight, paneRef, onSpots
 
   if (!box) return null;
   const position = (point: Point) => ({ left: `${point.x * 100}%`, top: `${point.y * 100}%` });
+  // In BOS mode the scale belongs to the schlieren picture: its ends are shifts, not temperatures.
+  const ends = thermal.bos.enabled ? bosScale(thermal.bos) : { top: formatTemperature(readings?.hot?.value), bottom: formatTemperature(readings?.cold?.value) };
+  const scaleTitle = !thermal.bos.enabled
+    ? "Шкала палитры: самая горячая и самая холодная точка кадра"
+    : thermal.bos.view === "difference"
+      ? "Шкала BOS: изменение яркости относительно фона"
+      : "Шкала BOS: смещение фона в пикселях кадра (плюс — вправо или вниз)";
   return (
     <div ref={layerRef} className="thermal-layer" style={{ left: box.left, top: box.top, width: box.width, height: box.height }} onDoubleClick={place}>
       {thermal.colorBar && (
-        <div className="thermal-scale" title="Шкала палитры: самая горячая и самая холодная точка кадра">
-          <b>{formatTemperature(readings?.hot?.value)}</b>
+        <div className="thermal-scale" title={scaleTitle}>
+          <b>{ends.top}</b>
           <i style={{ background: paletteGradient(thermal.palette === "camera" ? "whiteHot" : thermal.palette, "to top") }} />
-          <b>{formatTemperature(readings?.cold?.value)}</b>
+          <b>{ends.bottom}</b>
         </div>
       )}
       {thermal.hotSpot && readings?.hot && (
@@ -352,6 +361,73 @@ function CameraParams({ camera }: { camera: CameraConfig }) {
   );
 }
 
+/** Integer slider with its number field; `log` gives every decade the same travel (the gain). */
+function BosSlider({ label, value, range, unit, title, log = false, onChange }: {
+  label: string;
+  value: number;
+  range: readonly [number, number];
+  unit: string;
+  title: string;
+  log?: boolean;
+  onChange: (value: number) => void;
+}) {
+  const [min, max] = range;
+  const toSlider = (next: number) => (log ? Math.round((100 * Math.log(next / min)) / Math.log(max / min)) : next);
+  const fromSlider = (position: number) => (log ? Math.round(min * (max / min) ** (position / 100)) : position);
+  return (
+    <div className="slider-row" title={title}>
+      <span>{label}</span>
+      <input type="range" min={log ? 0 : min} max={log ? 100 : max} value={toSlider(value)} aria-label={label} onChange={(event) => onChange(fromSlider(Number(event.target.value)))} />
+      <NumberField value={value} integer unit={unit} className="compact" min={min} max={max} onChange={(next) => onChange(Math.round(clamp(next, range)))} />
+    </div>
+  );
+}
+
+/** Schlieren (BOS) settings of the thermal pane. */
+function BosEditor({ bos, onChange, onCapture }: { bos: BosConfig; onChange: (bos: BosConfig) => void; onCapture: () => void }) {
+  const patch = (update: Partial<BosConfig>) => onChange({ ...bos, ...update });
+  const scale = bosScale(bos);
+  return (
+    <>
+      <div className="setting-line">
+        <span>Шлирен-визуализация (BOS) <small>потоки нагретого воздуха по сдвигу фона</small></span>
+        <Toggle value={bos.enabled} onChange={(enabled) => patch({ enabled })} />
+      </div>
+      {bos.enabled && (
+        <>
+          <div className="slider-row">
+            <span>Вид</span>
+            <select value={bos.view} onChange={(event) => patch({ view: event.target.value as BosView })}>
+              {BOS_VIEWS.map((view) => (
+                <option key={view.id} value={view.id}>{view.label}</option>
+              ))}
+            </select>
+          </div>
+          <div className="slider-row">
+            <span>Фон</span>
+            <select value={bos.reference} onChange={(event) => patch({ reference: event.target.value as BosReference })}>
+              {BOS_REFERENCES.map((reference) => (
+                <option key={reference.id} value={reference.id}>{reference.label}</option>
+              ))}
+            </select>
+          </div>
+          <BosSlider label="Усиление" value={bos.gain} range={BOS_LIMITS.gain} unit="×" log title="Во сколько раз растянуть шкалу: ×10 — полная шкала 0,1 px смещения" onChange={(gain) => patch({ gain })} />
+          <BosSlider label="Окно" value={bos.window} range={BOS_LIMITS.window} unit="px" title="Полуразмер окна, по которому ищется смещение: больше — меньше шума, но грубее детали" onChange={(window) => patch({ window })} />
+          <BosSlider label="Сглаж." value={bos.average} range={BOS_LIMITS.average} unit="кадр" title="Сколько кадров усредняется в текущую картинку: меньше шума, но больше инерция" onChange={(average) => patch({ average })} />
+          <BosSlider label="Наложение" value={Math.round(bos.opacity * 100)} range={[BOS_LIMITS.opacity[0] * 100, BOS_LIMITS.opacity[1] * 100]} unit="%" title="Непрозрачность шлирен-картинки поверх тепловой" onChange={(percent) => patch({ opacity: percent / 100 })} />
+          <div className="bos-actions">
+            <button type="button" onClick={onCapture} title="Снять новый кадр фона (клавиша B)"><RefreshCw /> Снять фон · B</button>
+            <span>шкала {scale.bottom} … {scale.top}</span>
+          </div>
+          <p className="hint">
+            Нагретый воздух преломляет ИК-лучи и сдвигает текстуру фона на доли пикселя; каждый кадр сравнивается с кадром фона. Нужны неподвижная камера и фон с тепловой текстурой (кружки фольги на матовом картоне, решётка, кирпичная стена). Фон снимайте без потока; после поворота и зума он снимается заново сам. Скользящий фон показывает только меняющиеся потоки. Температуры и сведение считаются по исходной картинке.
+          </p>
+        </>
+      )}
+    </>
+  );
+}
+
 const UNIT_LABELS: { value: ThermalUnit; label: string }[] = [
   { value: "camera", label: "как подписывает камера" },
   { value: "celsius", label: "°C" },
@@ -359,12 +435,13 @@ const UNIT_LABELS: { value: ThermalUnit; label: string }[] = [
 ];
 
 /** Thermal settings in the camera drawer: palette, measuring points, extremes and the unit. */
-export function ThermalEditor({ camera, thermal, readings, onChange, onRetry }: {
+export function ThermalEditor({ camera, thermal, readings, onChange, onRetry, onBosCapture }: {
   camera: CameraConfig;
   thermal: ThermalConfig;
   readings: ThermalReadings | null;
   onChange: (thermal: ThermalConfig) => void;
   onRetry: () => void;
+  onBosCapture: () => void;
 }) {
   const patch = (update: Partial<ThermalConfig>) => onChange({ ...thermal, ...update });
   const patchSpot = (slot: number, update: Partial<ThermalSpot>) => patch({ spots: thermal.spots.map((spot, index) => (index === slot ? { ...spot, ...update } : spot)) });
@@ -410,6 +487,7 @@ export function ThermalEditor({ camera, thermal, readings, onChange, onRetry }: 
           ))}
         </select>
       </div>
+      <BosEditor bos={thermal.bos} onChange={(bos) => patch({ bos })} onCapture={onBosCapture} />
       <CameraParams camera={camera} />
       {readings?.error && (
         <div className="thermal-status">

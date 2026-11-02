@@ -14,6 +14,15 @@ interface Queue {
 }
 
 const queues = new Map<CameraConfig["id"], Queue>();
+const settledListeners = new Set<(id: CameraConfig["id"]) => void>();
+
+/** Calls `listener` whenever a camera has run every lens step queued for it. */
+export function onLensSettled(listener: (id: CameraConfig["id"]) => void): () => void {
+  settledListeners.add(listener);
+  return () => {
+    settledListeners.delete(listener);
+  };
+}
 
 /**
  * One lens step (wheel notch or button press). An idle camera gets it at once; steps arriving while
@@ -48,5 +57,6 @@ async function pump(queue: Queue): Promise<void> {
     }
   } finally {
     queue.busy = false;
+    for (const listener of settledListeners) listener(queue.camera.id);
   }
 }

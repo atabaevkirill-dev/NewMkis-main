@@ -263,7 +263,7 @@ function ReticleEditor({ reticles, onChange, linked, onLinkedChange, bothLabel }
   );
 }
 
-export function CameraDrawer({ camera, side, label, otherLabel, probe, video, streaming, onStreamingChange, onRestartStream, found, discovering, onDiscover, onPick, otherIp, thermal, reticlesLinked, onClose, onChange, onReticlesChange, onReticlesLinkedChange, onProbe, notify }: {
+export function CameraDrawer({ camera, side, label, otherLabel, probe, video, streaming, onStreamingChange, onRestartStream, found, discovering, onDiscover, onPick, otherIp, thermal, onBosCapture, reticlesLinked, onClose, onChange, onReticlesChange, onReticlesLinkedChange, onProbe, notify }: {
   camera: CameraConfig;
   side: "left" | "right";
   label: string;
@@ -281,6 +281,8 @@ export function CameraDrawer({ camera, side, label, otherLabel, probe, video, st
   otherIp: string;
   /** Last temperatures of this camera (thermal camera only). */
   thermal: ThermalReadings | null;
+  /** Captures a new BOS reference (thermal camera only). */
+  onBosCapture: () => void;
   reticlesLinked: boolean;
   onClose: () => void;
   onChange: (patch: Partial<CameraConfig>) => void;
@@ -420,7 +422,7 @@ export function CameraDrawer({ camera, side, label, otherLabel, probe, video, st
         {camera.id === "camera2" && (
           <Section
             title="Тепловизор"
-            badge={`${camera.thermal.spots.filter((spot) => spot.enabled).length}/3${thermal?.error ? " · ошибка" : ""}`}
+            badge={`${camera.thermal.spots.filter((spot) => spot.enabled).length}/3${camera.thermal.bos.enabled ? " · BOS" : ""}${thermal?.error ? " · ошибка" : ""}`}
             open={open === "thermal"}
             onToggle={() => toggle("thermal")}
           >
@@ -430,6 +432,7 @@ export function CameraDrawer({ camera, side, label, otherLabel, probe, video, st
               readings={thermal}
               onChange={(next) => onChange({ thermal: next })}
               onRetry={() => void thermalReset(camera.id)}
+              onBosCapture={onBosCapture}
             />
           </Section>
         )}
