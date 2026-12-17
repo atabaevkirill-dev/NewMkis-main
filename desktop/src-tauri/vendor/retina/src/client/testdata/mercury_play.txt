@@ -1,0 +1,6 @@
+RTSP/1.0 200 OK
+CSeq: 3
+Session: 1785302245
+Range: npt=0.000-
+RTP-Info: rtsp://192.168.1.123:554/live?channel=0&subtype=0&proto=Onvif/track_video;seq=40054;rtptime=0
+

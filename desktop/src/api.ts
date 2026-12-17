@@ -2,7 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { createDefaultConfig, migrateConfig, moduleName } from "./config";
-import type { AppConfig, CameraConfig, FoundCamera, MeasureParams, ProbeResult, ProbeTarget, RangeTarget, RangefinderEvent, RangefinderInfo, RangefinderSelfTest, RangefinderTargetMode, RecordingEvent, RockingEvent, RockingProfile, StreamEvent } from "./types";
+import type { AppConfig, CameraConfig, FoundCamera, MeasureParams, ProbeResult, ProbeTarget, RangeTarget, RangefinderEvent, RangefinderInfo, RangefinderSelfTest, RangefinderTargetMode, RecordingEvent, RelayInfo, RelaySettings, RelayStatus, RelayWriteResult, RockingEvent, RockingProfile, StreamEvent } from "./types";
 
 export type JogDirection = "left" | "right" | "up" | "down";
 
@@ -273,6 +273,60 @@ export async function rangefinderInfo(ip: string, port: number): Promise<Rangefi
 export async function onRangefinder(handler: (event: RangefinderEvent) => void): Promise<UnlistenFn> {
   if (!inTauri()) return () => undefined;
   return listen<RangefinderEvent>("rangefinder", (event) => handler(event.payload));
+}
+
+/** Where the relay board is: gateway address and the board's Pelco-D address. */
+export interface RelayTarget {
+  ip: string;
+  port: number;
+  address: number;
+}
+
+export const relayTarget = (config: Pick<AppConfig, "relayIp" | "relayPort" | "relayAddress">): RelayTarget => ({ ip: config.relayIp, port: config.relayPort, address: config.relayAddress });
+
+/** Temperature, voltage, protection status and the three outputs. The gateway serves one client: the link is closed after a few idle seconds. */
+export async function relayStatus(target: RelayTarget): Promise<RelayStatus> {
+  if (!inTauri()) throw new Error(BROWSER_MODE);
+  return invoke<RelayStatus>("relay_status", { ...target });
+}
+
+/** Switches one output (1–3) and returns the status read back from the board. */
+export async function relayChannel(target: RelayTarget, channel: number, on: boolean): Promise<RelayStatus> {
+  if (!inTauri()) throw new Error(BROWSER_MODE);
+  return invoke<RelayStatus>("relay_channel", { ...target, channel, on });
+}
+
+export async function relayAllOff(target: RelayTarget): Promise<RelayStatus> {
+  if (!inTauri()) throw new Error(BROWSER_MODE);
+  return invoke<RelayStatus>("relay_all_off", { ...target });
+}
+
+export async function relayInfo(target: RelayTarget): Promise<RelayInfo> {
+  if (!inTauri()) throw new Error(BROWSER_MODE);
+  return invoke<RelayInfo>("relay_info", { ...target });
+}
+
+/** Gives the gateway port back to other consoles (BtWorks, ProjectorOPU); the next command opens it again. */
+export async function relayRelease(): Promise<void> {
+  if (!inTauri()) return;
+  await invoke("relay_release");
+}
+
+export async function relaySettingsRead(target: RelayTarget): Promise<RelaySettings> {
+  if (!inTauri()) throw new Error(BROWSER_MODE);
+  return invoke<RelaySettings>("relay_settings_read", { ...target });
+}
+
+/** Writes into the board's working memory and returns what the board holds afterwards; lost at power-off until saved. */
+export async function relaySettingsWrite(target: RelayTarget, settings: RelaySettings): Promise<RelayWriteResult> {
+  if (!inTauri()) throw new Error(BROWSER_MODE);
+  return invoke<RelayWriteResult>("relay_settings_write", { ...target, settings });
+}
+
+/** Stores the working settings in the board's non-volatile memory. */
+export async function relaySettingsSave(target: RelayTarget): Promise<void> {
+  if (!inTauri()) throw new Error(BROWSER_MODE);
+  await invoke("relay_settings_save", { ...target });
 }
 
 /** Writes a diagnostic line into the native log (used for video timing measurements). */

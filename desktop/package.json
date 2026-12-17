@@ -13,7 +13,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "dev:native": "tauri dev",
-    "check": "npm run build && cargo check --manifest-path src-tauri/Cargo.toml",
+    "test:vision": "node --experimental-strip-types scripts/registration-check.mjs && node --experimental-strip-types scripts/alignment-check.mjs",
+    "check": "npm run build && npm run test:vision && cargo check --manifest-path src-tauri/Cargo.toml",
     "doctor": "node scripts/doctor.mjs"
   },
   "dependencies": {

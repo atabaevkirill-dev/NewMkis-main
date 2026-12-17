@@ -615,12 +615,17 @@ pub(crate) fn parse_play(
     for s in rtp_info.split(',') {
         let s = s.trim();
         let mut parts = s.split(';');
-        let url = parts
-            .next()
-            .expect("split always returns at least one part")
-            .strip_prefix("url=")
-            .ok_or_else(|| "RTP-Info missing stream URL".to_string())?;
-        let url = join_control(&presentation.base_url, url)?;
+        let first = parts.next().expect("split always returns at least one part");
+        // MKIS100TEST patch: an entry must start with `url=`, but some servers leave the key out and start
+        // with the URL itself (a GStreamer-based thermal camera, «MERCURY», sends
+        // `RTP-Info: rtsp://…/live?channel=0&subtype=0&proto=Onvif/track_video;seq=40054;rtptime=0`), and
+        // a server may give no URL at all. Upstream fails the whole PLAY on either. Here a bare absolute URL is
+        // taken as the URL, and an entry without one still applies to a single-stream presentation.
+        let (url, first_param) = match first.strip_prefix("url=") {
+            Some(url) => (Some(url), None),
+            None if first.contains("://") || first.starts_with('/') => (Some(first), None),
+            None => (None, Some(first)),
+        };
         let stream = if presentation.streams.len() == 1 {
             // The server is allowed to not specify a stream control URL for
             // single-stream presentations. Additionally, some buggy
@@ -631,16 +636,19 @@ pub(crate) fn parse_play(
             // containers.
             // https://datatracker.ietf.org/doc/html/rfc2326#section-14.3
             Some(&mut presentation.streams[0])
-        } else {
+        } else if let Some(url) = url {
+            let url = join_control(&presentation.base_url, url)?;
             presentation
                 .streams
                 .iter_mut()
                 .find(|s| matches!(&s.control, Some(u) if u == &url))
+        } else {
+            None
         };
         let stream = match stream {
             Some(s) => s,
             None => {
-                log::warn!("RTP-Info contains unknown stream {}", url);
+                log::warn!("RTP-Info contains unknown stream {}", s);
                 continue;
             }
         };
@@ -658,7 +666,7 @@ pub(crate) fn parse_play(
             super::StreamState::Init(init) => init,
             super::StreamState::Playing { .. } => unreachable!(),
         };
-        for part in parts {
+        for part in first_param.into_iter().chain(parts) {
             if part.is_empty() {
                 continue;
             }
@@ -1539,6 +1547,81 @@ mod tests {
             }
             _ => panic!(),
         };
+    }
+
+    /// MKIS100TEST patch: an `RTP-Info` entry that starts with the URL itself, without `url=`.
+    ///
+    /// A GStreamer-based thermal camera («MERCURY», 2026-12) sends, e.g.:
+    /// `RTP-Info: rtsp://192.168.1.123:554/live?channel=0&subtype=0&proto=Onvif/track_video;seq=40054;rtptime=0`
+    #[test]
+    fn rtp_info_without_url_key() {
+        init_logging();
+        let base = "rtsp://192.168.1.110:5049/H264?channel=1&subtype=1&unicast=true&proto=Onvif";
+        let mut p = parse_describe(base, include_bytes!("testdata/gw_sub_describe.txt")).unwrap();
+        p.streams[0].state = dummy_stream_state_init(None);
+        super::parse_play(&response(include_bytes!("testdata/mercury_play.txt")).0, &mut p).unwrap();
+        match &p.streams[0].state {
+            StreamState::Init(s) => {
+                assert_eq!(s.initial_seq, Some(40054));
+                assert_eq!(s.initial_rtptime, Some(0));
+            }
+            _ => panic!(),
+        };
+    }
+
+    /// MKIS100TEST patch: an `RTP-Info` entry with no URL at all still applies to a single stream, and is
+    /// skipped (not an error) when there are several.
+    #[test]
+    fn rtp_info_without_any_url() {
+        init_logging();
+        let play = b"RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: 1\r\nRTP-Info: seq=7;rtptime=9\r\n\r\n";
+        let base = "rtsp://192.168.1.110:5049/H264?channel=1&subtype=1&unicast=true&proto=Onvif";
+        let mut single = parse_describe(base, include_bytes!("testdata/gw_sub_describe.txt")).unwrap();
+        single.streams[0].state = dummy_stream_state_init(None);
+        super::parse_play(&response(play).0, &mut single).unwrap();
+        match &single.streams[0].state {
+            StreamState::Init(s) => {
+                assert_eq!(s.initial_seq, Some(7));
+                assert_eq!(s.initial_rtptime, Some(9));
+            }
+            _ => panic!(),
+        };
+        let mut two = parse_describe(
+            "rtsp://192.168.5.206:554/h264Preview_01_main",
+            include_bytes!("testdata/reolink_describe.txt"),
+        )
+        .unwrap();
+        two.streams[0].state = dummy_stream_state_init(None);
+        two.streams[1].state = dummy_stream_state_init(None);
+        super::parse_play(&response(play).0, &mut two).unwrap();
+        match &two.streams[0].state {
+            StreamState::Init(s) => assert_eq!(s.initial_seq, None),
+            _ => panic!(),
+        };
+    }
+
+    /// MKIS100TEST patch: URLs without `url=` still find their streams when there are several.
+    #[test]
+    fn rtp_info_without_url_key_two_streams() {
+        init_logging();
+        let mut p = parse_describe(
+            "rtsp://192.168.5.206:554/h264Preview_01_main",
+            include_bytes!("testdata/reolink_describe.txt"),
+        )
+        .unwrap();
+        p.streams[0].state = dummy_stream_state_init(None);
+        p.streams[1].state = dummy_stream_state_init(None);
+        let play = b"RTSP/1.0 200 OK\r\nCSeq: 6\r\nSession: F8F8E425\r\nRTP-Info: rtsp://192.168.5.206/h264Preview_01_main/trackID=1;seq=5;rtptime=6,rtsp://192.168.5.206/h264Preview_01_main/trackID=2;seq=7;rtptime=8\r\n\r\n";
+        super::parse_play(&response(play).0, &mut p).unwrap();
+        for (stream, seq, rtptime) in [(0, 5, 6), (1, 7, 8)] {
+            match &p.streams[stream].state {
+                StreamState::Init(s) => {
+                    assert_eq!(s.initial_seq, Some(seq));
+                    assert_eq!(s.initial_rtptime, Some(rtptime));
+                }
+                _ => panic!(),
+            };
+        }
     }
 
     /// Some Hikvision cameras send SSRC with a leading space in the

@@ -1,5 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { COARSE_WIDTH, findBlob, refineCentroid, type TargetFix } from "./alignment";
+import { memo, useEffect, useMemo, useRef } from "react";
 import { diagLog, inTauri, startCameraStream } from "./api";
 import type { BosEvent, BosRequest, BosResponse, BosSettings } from "./bos";
 import { OFF_STATS } from "./config";
@@ -13,7 +12,6 @@ import type { BosConfig, CameraConfig, PaletteId, StreamEvent, VideoStats } from
  */
 const MAX_DECODE_QUEUE = 60;
 const STATS_MS = 1000;
-const MEASURE_MS = 200;
 /**
  * No frame drawn for this long: the picture is cleared and the pane shows «НЕТ СИГНАЛА», so a frozen
  * frame never passes for live video and alignment stops measuring it (the native side reconnects after 5 s).
@@ -24,15 +22,14 @@ const NO_SIGNAL_MS = 2000;
  * Renders one camera stream. Encoded H.264/H.265 frames arrive from the native RTSP client and are
  * decoded by WebCodecs (hardware decoder when available) straight onto the canvas.
  */
-export const VideoSurface = memo(function VideoSurface({ camera, active, restartKey, onStats, measure, onTarget, palette = "camera", bos = null, bosCapture = 0, onBos }: {
+export const VideoSurface = memo(function VideoSurface({ camera, active, restartKey, onStats, onCanvas, palette = "camera", bos = null, bosCapture = 0, onBos }: {
   camera: CameraConfig;
   active: boolean;
   /** Changing it reopens the stream, e.g. after the password was changed. */
   restartKey: number;
   onStats: (id: CameraConfig["id"], stats: VideoStats) => void;
-  /** Search the frames for the hot alignment target. */
-  measure: boolean;
-  onTarget: (id: CameraConfig["id"], fix: TargetFix | null) => void;
+  /** Hands over the canvas the camera's own pixels are drawn on (alignment reads the frames from it), or null when it goes. */
+  onCanvas: (id: CameraConfig["id"], canvas: HTMLCanvasElement | null) => void;
   /** False-colour palette, applied as a CSS filter: the canvas pixels stay the camera's own for measuring. */
   palette?: PaletteId;
   /** Schlieren picture (BOS) drawn over the video on its own canvas, or null. */
@@ -49,9 +46,8 @@ export const VideoSurface = memo(function VideoSurface({ camera, active, restart
   onBosRef.current = onBos;
   const onStatsRef = useRef(onStats);
   onStatsRef.current = onStats;
-  const onTargetRef = useRef(onTarget);
-  onTargetRef.current = onTarget;
-  const [marker, setMarker] = useState<{ left: number; top: number } | null>(null);
+  const onCanvasRef = useRef(onCanvas);
+  onCanvasRef.current = onCanvas;
   const { id, ip, rtspPort, onvifPort, username, streamPath, streamAuto, flipX, flipY } = camera;
   const lut = useMemo(() => paletteLut(palette), [palette]);
   // Read by the worker feed for every frame, so a settings change never restarts BOS.
@@ -129,48 +125,11 @@ export const VideoSurface = memo(function VideoSurface({ camera, active, restart
     if (bosCapture) bosRef.current?.reset();
   }, [bosCapture]);
 
-  // Alignment: ~5 times a second find the hot target and report its sub-pixel position.
+  // The alignment reads the camera's own pixels (no palette, no mirroring) from this canvas.
   useEffect(() => {
-    const canvas = canvasRef.current;
-    const report = (fix: TargetFix | null) => {
-      onTargetRef.current(id, fix);
-      if (!fix || !canvas) return setMarker(null);
-      const rect = canvas.getBoundingClientRect();
-      setMarker({ left: rect.width / 2 + (fix.x - fix.width / 2) * fix.scale, top: rect.height / 2 + (fix.y - fix.height / 2) * fix.scale });
-    };
-    if (!measure || !active || !canvas) {
-      report(null);
-      return;
-    }
-    const coarse = document.createElement("canvas");
-    const coarseContext = coarse.getContext("2d", { willReadFrequently: true });
-    const context = canvas.getContext("2d");
-    const timer = window.setInterval(() => {
-      const { width, height } = canvas;
-      const rect = canvas.getBoundingClientRect();
-      if (!coarseContext || !context || width < 16 || height < 16 || rect.width === 0) return report(null);
-      coarse.width = COARSE_WIDTH;
-      coarse.height = Math.max(1, Math.round((COARSE_WIDTH * height) / width));
-      coarseContext.drawImage(canvas, 0, 0, coarse.width, coarse.height);
-      const blob = findBlob(coarseContext.getImageData(0, 0, coarse.width, coarse.height));
-      if (!blob) return report(null);
-      const factor = width / coarse.width;
-      const x0 = Math.max(0, Math.floor((blob.x0 - 1) * factor));
-      const y0 = Math.max(0, Math.floor((blob.y0 - 1) * factor));
-      const x1 = Math.min(width, Math.ceil((blob.x1 + 2) * factor));
-      const y1 = Math.min(height, Math.ceil((blob.y1 + 2) * factor));
-      const centroid = refineCentroid(context.getImageData(x0, y0, x1 - x0, y1 - y0), blob.threshold);
-      if (!centroid) return report(null);
-      // The canvas holds the camera's own orientation; the fix is where the operator sees the target.
-      const x = x0 + centroid.x;
-      const y = y0 + centroid.y;
-      report({ x: flipX ? width - x : x, y: flipY ? height - y : y, width, height, scale: Math.min(rect.width / width, rect.height / height) });
-    }, MEASURE_MS);
-    return () => {
-      window.clearInterval(timer);
-      report(null);
-    };
-  }, [measure, active, id, flipX, flipY]);
+    onCanvasRef.current(id, canvasRef.current);
+    return () => onCanvasRef.current(id, null);
+  }, [id]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -363,7 +322,6 @@ export const VideoSurface = memo(function VideoSurface({ camera, active, restart
           style={{ opacity: bos.opacity, transform: flipX || flipY ? `scale(${flipX ? -1 : 1}, ${flipY ? -1 : 1})` : undefined }}
         />
       )}
-      {marker && <i className="target-marker" style={{ left: marker.left, top: marker.top }} title="Найденная мишень" />}
     </>
   );
 });

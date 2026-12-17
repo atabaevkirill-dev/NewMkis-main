@@ -149,6 +149,24 @@ impl InorderParser {
         let ssrc = header.ssrc();
         let loss =
             sequence_number.wrapping_sub(self.seq.map(|s| s.next).unwrap_or(sequence_number));
+        // MKIS100TEST patch: a GStreamer-based thermal camera («MERCURY», 2026-12) announces one SSRC in its
+        // SETUP response and sends its packets with another. When the very first packet carries exactly the
+        // sequence number the PLAY response announced, it belongs to this session, so its SSRC is taken
+        // instead of failing; any later mismatch, or a first packet with another sequence number (stale data
+        // from an old session), still fails as upstream does.
+        if self.seen_rtp_packets == 0
+            && matches!(self.ssrc, Some(Ssrc { init: InitialExpectation::PlayResponseHeader, ssrc: announced }) if announced != ssrc)
+            && matches!(self.seq, Some(Seq { init: InitialExpectation::PlayResponseHeader, next }) if next == sequence_number)
+        {
+            log::warn!(
+                "first RTP packet has ssrc={ssrc:08x} although the server announced {:08x?}; its seq={sequence_number} is the announced one, so taking its ssrc",
+                self.ssrc.map(|s| s.ssrc),
+            );
+            self.ssrc = Some(Ssrc {
+                init: InitialExpectation::RtpPacket,
+                ssrc,
+            });
+        }
         if matches!(self.ssrc, Some(s) if s.ssrc != ssrc) {
             note_stale_live555_data_if_tcp(tool, session_options, conn_ctx, stream_ctx, pkt_ctx);
             bail!(ErrorInt::RtpPacketError {
@@ -392,6 +410,42 @@ mod tests {
             Ok(None) => {}
             o => panic!("unexpected packet 2 result: {o:#?}"),
         }
+    }
+
+    /// MKIS100TEST patch: the first packet's SSRC is taken when it differs from the announced one but its
+    /// sequence number is the announced one; otherwise a wrong SSRC still fails.
+    #[test]
+    fn announced_ssrc_differs_from_the_packets() {
+        let run = |parser: &mut InorderParser, timeline: &mut Timeline, seq: u16, ssrc: u32| {
+            let pkt = crate::rtp::build_raw_rtp(seq, u32::from(seq) * 3000, 96, ssrc, true, *b"pkt").unwrap();
+            let (header, _) = PacketHeader::validate(&pkt[..]).unwrap();
+            parser.rtp(
+                &SessionOptions::default(),
+                &StreamContext::dummy(),
+                None,
+                &ConnectionContext::dummy(),
+                &PacketContext::dummy(),
+                timeline,
+                0,
+                &header,
+            )
+        };
+        // Values seen on the camera: SETUP said ssrc=00050250, the packets carry 0000c44a, PLAY said seq=30154.
+        let mut timeline = Timeline::new(None, 90_000, None).unwrap();
+        let mut parser = InorderParser::new(Some(0x0005_0250), Some(30154), UnknownRtcpSsrcPolicy::Default);
+        assert!(matches!(run(&mut parser, &mut timeline, 30154, 0xc44a), Ok(Some(_))));
+        assert!(matches!(run(&mut parser, &mut timeline, 30155, 0xc44a), Ok(Some(_))));
+        assert!(run(&mut parser, &mut timeline, 30156, 0x0005_0250).is_err(), "the SSRC is fixed after the first packet");
+
+        // A first packet with another SSRC and another sequence number is not this session's.
+        let mut timeline = Timeline::new(None, 90_000, None).unwrap();
+        let mut parser = InorderParser::new(Some(0x0005_0250), Some(30154), UnknownRtcpSsrcPolicy::Default);
+        assert!(run(&mut parser, &mut timeline, 12, 0xc44a).is_err());
+
+        // Without an announced sequence number there is nothing to tell them apart: it fails as upstream.
+        let mut timeline = Timeline::new(None, 90_000, None).unwrap();
+        let mut parser = InorderParser::new(Some(0x0005_0250), None, UnknownRtcpSsrcPolicy::Default);
+        assert!(run(&mut parser, &mut timeline, 30154, 0xc44a).is_err());
     }
 
     #[test]

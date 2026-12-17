@@ -1,5 +1,5 @@
 import { KIND_LABELS } from "./config";
-import type { AppConfig, ModuleView, ProbeResult, RangefinderSelfTest, TestKind, TestRecord } from "./types";
+import type { AppConfig, ModuleView, ProbeResult, RangefinderSelfTest, RelayInfo, RelayStatus, TestKind, TestRecord } from "./types";
 
 export const testKey = (moduleId: string, kind: TestKind) => `${moduleId}:${kind}`;
 
@@ -7,6 +7,7 @@ export const testKey = (moduleId: string, kind: TestKind) => `${moduleId}:${kind
 export const SELF_TESTS: Record<string, string> = {
   platform: "Самодиагностика осей PAN/TILT",
   rangefinder: "Самодиагностика дальномера (один импульс лазера)",
+  relay: "Опрос платы Relay X3 (версия, температура, напряжение, статус защит)",
 };
 
 /** Checks a module needs for the protocol: TCP for every module, plus its self-test where it has one. */
@@ -23,6 +24,25 @@ export function rangefinderSelfTestRecord(test: RangefinderSelfTest, at = new Da
     detail: test.ok ? `норма · ${echo} · статус ${test.raw}` : `неисправность: ${faults.join(", ")} · статус ${test.raw}`,
     at: at.toISOString(),
   };
+}
+
+/** What the board reports as wrong (an empty list = nothing flagged). Outputs being on or off is not a fault. */
+export function relayFaults(status: RelayStatus): string[] {
+  const faults: string[] = [];
+  if (status.voltageError) faults.push("ошибка напряжения");
+  if (status.polarityError) faults.push("ошибка полярности");
+  status.channels.forEach((channel, index) => {
+    if (channel.error) faults.push(`канал ${index + 1}: ошибка выхода`);
+    if (channel.tempError) faults.push(`канал ${index + 1}: ошибка температуры`);
+  });
+  return faults;
+}
+
+/** The board answered the version, temperature, voltage and status queries and flags no fault. */
+export function relayPollRecord(status: RelayStatus, info: RelayInfo, at = new Date()): TestRecord {
+  const faults = relayFaults(status);
+  const reading = `версия ${info.version} · ${status.temperature.toFixed(2)} °C · ${status.voltage.toFixed(2)} В · статус 0x${status.word.toString(16).toUpperCase().padStart(4, "0")}`;
+  return { moduleId: "relay", kind: "selftest", ok: faults.length === 0, detail: faults.length ? `неисправность: ${faults.join(", ")} · ${reading}` : `плата отвечает · ${reading}`, at: at.toISOString() };
 }
 
 export function tcpRecord(result: ProbeResult, at = new Date()): TestRecord {
@@ -86,7 +106,7 @@ const TCP_CHECK = "Сетевая доступность (TCP)";
 const formatTime = (iso: string) =>
   new Date(iso).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
-/** Every visible module needs a TCP check; the platform and the rangefinder also their self-tests. */
+/** Every visible module needs a TCP check; the platform, the rangefinder and the relay board also their own checks. */
 export function buildReport(
   config: AppConfig,
   modules: ModuleView[],

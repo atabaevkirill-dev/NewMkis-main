@@ -3,6 +3,7 @@ mod mp4fix;
 mod onvif;
 mod rangefinder;
 mod record;
+mod relay;
 mod split;
 mod thermal;
 mod video;
@@ -832,7 +833,7 @@ struct ProbeResult {
     error: Option<String>,
 }
 
-fn probe_one(platform: &Platform, target: ProbeTarget) -> ProbeResult {
+fn probe_one(platform: &Platform, relay: &relay::Relay, target: ProbeTarget) -> ProbeResult {
     let ProbeTarget { id, ip, port } = target;
     let address = match validate_target(&ip, port) {
         Ok(address) => address,
@@ -845,8 +846,9 @@ fn probe_one(platform: &Platform, target: ProbeTarget) -> ProbeResult {
             }
         }
     };
-    if platform.is_linked_to(address) {
-        // The control link is already open; a second connection may be refused by the device.
+    if platform.is_linked_to(address) || relay.is_linked_to(address) {
+        // The control link is already open; a second connection may be refused by the device (the
+        // relay's gateway serves one client at a time).
         return ProbeResult {
             id,
             connected: true,
@@ -871,11 +873,11 @@ fn probe_one(platform: &Platform, target: ProbeTarget) -> ProbeResult {
     }
 }
 
-fn probe_all(platform: &Platform, targets: Vec<ProbeTarget>) -> Vec<ProbeResult> {
+fn probe_all(platform: &Platform, relay: &relay::Relay, targets: Vec<ProbeTarget>) -> Vec<ProbeResult> {
     thread::scope(|scope| {
         let workers: Vec<_> = targets
             .into_iter()
-            .map(|target| scope.spawn(move || probe_one(platform, target)))
+            .map(|target| scope.spawn(move || probe_one(platform, relay, target)))
             .collect();
         workers
             .into_iter()
@@ -887,6 +889,7 @@ fn probe_all(platform: &Platform, targets: Vec<ProbeTarget>) -> Vec<ProbeResult>
 #[tauri::command]
 async fn probe_devices(
     platform: State<'_, Arc<Platform>>,
+    relay: State<'_, Arc<relay::Relay>>,
     targets: Vec<ProbeTarget>,
 ) -> Result<Vec<ProbeResult>, String> {
     if targets.len() > MAX_PROBE_TARGETS {
@@ -895,7 +898,8 @@ async fn probe_devices(
         ));
     }
     let platform = Arc::clone(platform.inner());
-    run_blocking(move || Ok(probe_all(&platform, targets))).await
+    let relay = Arc::clone(relay.inner());
+    run_blocking(move || Ok(probe_all(&platform, &relay, targets))).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -907,18 +911,22 @@ pub fn run() {
     let rangefinder = Arc::new(rangefinder::Rangefinder::default());
     let rangefinder_watchdog = Arc::clone(&rangefinder);
     let rangefinder_exit = Arc::clone(&rangefinder);
+    let relay = Arc::new(relay::Relay::default());
+    let relay_watchdog = Arc::clone(&relay);
     tauri::Builder::default()
         .manage(platform)
         .manage(Arc::new(video::Streams::default()))
         .manage(lens)
         .manage(Arc::new(thermal::Thermal::default()))
         .manage(rangefinder)
+        .manage(relay)
         .manage(Arc::new(split::SplitFiles::default()))
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             spawn_jog_watchdog(watchdog);
             onvif::spawn_lens_watchdog(lens_watchdog);
             rangefinder::spawn_watchdog(rangefinder_watchdog, app.handle().clone());
+            relay::spawn_watchdog(relay_watchdog);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -945,6 +953,14 @@ pub fn run() {
             rangefinder::rangefinder_gates,
             rangefinder::rangefinder_self_test,
             rangefinder::rangefinder_info,
+            relay::relay_status,
+            relay::relay_channel,
+            relay::relay_all_off,
+            relay::relay_info,
+            relay::relay_release,
+            relay::relay_settings_read,
+            relay::relay_settings_write,
+            relay::relay_settings_save,
             discovery::discover_cameras,
             video::camera_stream_start,
             video::camera_stream_stop,

@@ -1,9 +1,12 @@
 import { useEffect, useState } from "react";
 import type { Dispatch, ReactNode, SetStateAction } from "react";
-import { Activity, Camera, Check, ChevronUp, CircleDot, Crosshair, Eye, EyeOff, FileText, FolderOpen, LocateFixed, Pencil, Play, Plus, Radio, RefreshCw, Ruler, Square, Trash2, Video, X } from "lucide-react";
-import { chooseRecordingDirectory, probeModules, rangefinderGates, rangefinderInfo, rangefinderSelfTest, runPlatformSelfTest, startRockingProfile, stopRockingProfile } from "./api";
+import { AlignCenter, Camera, Check, ChevronUp, CircleDot, Crosshair, FileText, FolderOpen, LocateFixed, Pencil, Play, Plug, Plus, Power, Radio, RefreshCw, Ruler, Square, Trash2, Video, X } from "lucide-react";
+import { chooseRecordingDirectory, probeModules, rangefinderGates, rangefinderInfo, rangefinderSelfTest, relayAllOff, relayChannel, relayInfo, relayRelease, relaySettingsRead, relaySettingsSave, relaySettingsWrite, relayStatus, relayTarget, runPlatformSelfTest, startRockingProfile, stopRockingProfile } from "./api";
 import { describeCode, formatMetres, mainTarget, rangeLabel } from "./rangefinder";
+import { RELAY_CHANNELS, channelNote, hex, protectionLine, relayProblem, sameSettings, setAt } from "./relay";
+import { signed, type AlignmentView } from "./alignment";
 import {
+  ALIGNMENT_LIMITS,
   DEFAULT_MODULE_NAMES,
   KIND_LABELS,
   MAX_CUSTOM_MODULES,
@@ -11,6 +14,7 @@ import {
   MODULE_PRESETS,
   PLATFORM_LIMITS,
   RANGEFINDER_LIMITS,
+  RELAY_LIMITS,
   RETICLE_COLORS,
   SIGHT_LIMITS,
   SIGHT_STYLES,
@@ -23,22 +27,28 @@ import {
   validateModuleDraft,
   type ModuleDraft,
 } from "./config";
-import { moduleKinds, rangefinderSelfTestRecord, selfTestRecord, tcpRecord, testKey } from "./report";
+import { moduleKinds, rangefinderSelfTestRecord, relayPollRecord, selfTestRecord, tcpRecord, testKey } from "./report";
 import { Countdown, NumberField, Toggle, useConfirm } from "./ui";
 import type { JogControl } from "./useJog";
 import type { SplitStatus } from "./splitRecorder";
-import type { AppConfig, CameraConfig, DeviceKind, ModuleView, Notify, ProbeResult, RangeOverlay, RangeSightConfig, RangeSightStyle, RangefinderConfig, RangefinderInfo, RangefinderSelfTest, RangefinderStatus, RangefinderTargetMode, RecordingConfig, RecordingEvent, RockingEvent, RockingProfile, TestRecord, VideoStats } from "./types";
+import type { AlignmentConfig, AppConfig, CameraConfig, DeviceKind, ModuleView, Notify, ProbeResult, RangeOverlay, RangeSightConfig, RangeSightStyle, RangefinderConfig, RangefinderInfo, RangefinderSelfTest, RangefinderStatus, RangefinderTargetMode, RecordingConfig, RecordingEvent, RelayChannelFlags, RelayInfo, RelaySettings, RelayStatus, RelayZones, RockingEvent, RockingProfile, TestRecord, VideoStats } from "./types";
 
-export type SystemTab = "summary" | "platform" | "rangefinder" | "tests" | "record";
+export type SystemTab = "cameras" | "platform" | "rangefinder" | "relay" | "devices" | "alignment" | "tests" | "record";
 type SetConfig = Dispatch<SetStateAction<AppConfig>>;
 
 const TABS: { id: SystemTab; label: string; icon: ReactNode }[] = [
-  { id: "summary", label: "Сводка", icon: <Activity /> },
+  { id: "cameras", label: "Камеры", icon: <Camera /> },
   { id: "platform", label: "Поворотка", icon: <LocateFixed /> },
   { id: "rangefinder", label: "Дальномер", icon: <Ruler /> },
+  { id: "relay", label: "Реле", icon: <Power /> },
+  { id: "devices", label: "Устройства", icon: <Plug /> },
+  { id: "alignment", label: "Сведение", icon: <AlignCenter /> },
   { id: "tests", label: "Тесты", icon: <Radio /> },
   { id: "record", label: "Запись", icon: <Video /> },
 ];
+/** Tabs of a single device: the strip next to the tabs shows and edits that device's module. */
+const DEVICE_TABS: Partial<Record<SystemTab, string>> = { platform: "platform", rangefinder: "rangefinder", relay: "relay" };
+const ENABLED_TITLE = "Выключенный модуль не опрашивается, не показывается в строке состояния и не входит в протокол испытаний (дальномер при выключении не подключается при запуске, реле не опрашивается)";
 const KINDS = Object.keys(MODULE_PRESETS) as DeviceKind[];
 
 function linkLabel(module: ModuleView, probe: ProbeResult | undefined): string {
@@ -48,11 +58,11 @@ function linkLabel(module: ModuleView, probe: ProbeResult | undefined): string {
   return probe.latencyMs === null ? "связь" : `${probe.latencyMs} мс`;
 }
 
-function ModuleRow({ module, probe, onEdit, onToggleHidden, onRemove }: {
+function ModuleRow({ module, probe, onEdit, onToggleEnabled, onRemove }: {
   module: ModuleView;
   probe: ProbeResult | undefined;
   onEdit: () => void;
-  onToggleHidden: () => void;
+  onToggleEnabled: (enabled: boolean) => void;
   onRemove: () => void;
 }) {
   const [armed, confirm] = useConfirm();
@@ -66,14 +76,78 @@ function ModuleRow({ module, probe, onEdit, onToggleHidden, onRemove }: {
       <span className="module-latency" title={probe?.error ?? undefined}>{linkLabel(module, probe)}</span>
       <div className="row-tools">
         <button type="button" onClick={onEdit} title="Переименовать или изменить адрес"><Pencil /></button>
-        <button type="button" onClick={onToggleHidden} title={module.hidden ? "Показывать" : "Скрыть из сводки и строки статуса"}>
-          {module.hidden ? <Eye /> : <EyeOff />}
-        </button>
         {!module.builtin && (
           <button type="button" className={`danger-tool ${armed ? "armed" : ""}`} onClick={() => confirm(onRemove)} title={armed ? "Нажмите ещё раз, чтобы удалить" : "Удалить модуль"}>
             {armed ? "Удалить?" : <Trash2 />}
           </button>
         )}
+        <Toggle value={!module.hidden} onChange={onToggleEnabled} label="Вкл" title={ENABLED_TITLE} />
+      </div>
+    </div>
+  );
+}
+
+/**
+ * The module of the device shown on the current tab, next to the tabs: name, address, link, the switch that
+ * enables it, and an inline editor for name and address.
+ */
+function ModuleStrip({ module, probe, setConfig, onProbeResults, notify }: {
+  module: ModuleView;
+  probe: ProbeResult | undefined;
+  setConfig: SetConfig;
+  onProbeResults: (results: ProbeResult[]) => void;
+  notify: Notify;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [probing, setProbing] = useState(false);
+  const [draft, setDraft] = useState<ModuleDraft>({ kind: module.kind, name: module.name, ip: module.ip, port: String(module.port) });
+  const error = editing ? validateModuleDraft(draft, true) : null;
+  const state = module.hidden ? "hidden" : probe?.connected ? "online" : probe ? "offline" : "unknown";
+
+  const startEdit = () => {
+    setDraft({ kind: module.kind, name: module.name, ip: module.ip, port: String(module.port) });
+    setEditing(true);
+  };
+  const commit = () => {
+    if (error) return notify(error, "error");
+    setConfig((config) => saveModule(config, module.id, draft));
+    notify(`«${draft.name.trim() || DEFAULT_MODULE_NAMES[module.id]}» · ${draft.ip}:${draft.port} сохранено`);
+    setEditing(false);
+  };
+  const probeNow = async () => {
+    setProbing(true);
+    try {
+      onProbeResults(await probeModules([{ id: module.id, ip: module.ip, port: module.port }]));
+    } catch (reason) {
+      notify(`Проверка не выполнена: ${String(reason)}`, "error");
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  if (editing) {
+    return (
+      <form className="module-strip editing" onSubmit={(event) => { event.preventDefault(); commit(); }}>
+        <input placeholder={DEFAULT_MODULE_NAMES[module.id]} title={`Пустое поле вернёт имя «${DEFAULT_MODULE_NAMES[module.id]}»`} value={draft.name} maxLength={MAX_NAME_LENGTH} autoFocus aria-label="Название" onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))} />
+        <input placeholder="IP-адрес" value={draft.ip} spellCheck={false} aria-label="IP-адрес" className={draft.ip && !isIPv4(draft.ip) ? "invalid" : ""} onChange={(event) => setDraft((current) => ({ ...current, ip: event.target.value.trim() }))} />
+        <input placeholder="Порт" value={draft.port} inputMode="numeric" aria-label="Порт" onChange={(event) => setDraft((current) => ({ ...current, port: event.target.value.replace(/\D/g, "") }))} />
+        <div className="row-tools">
+          <button type="submit" disabled={Boolean(error)} title={error ?? "Сохранить"}><Check /></button>
+          <button type="button" onClick={() => setEditing(false)} title="Отмена"><X /></button>
+        </div>
+      </form>
+    );
+  }
+  return (
+    <div className={`module-strip ${state}`}>
+      <i className="module-dot" />
+      <strong title={`${module.name} · ${module.protocol}`}>{module.name}</strong>
+      <code>{module.ip}:{module.port}</code>
+      <span className="module-latency" title={probe?.error ?? undefined}>{linkLabel(module, probe)}</span>
+      <div className="row-tools">
+        <button type="button" onClick={() => void probeNow()} disabled={probing || module.hidden} title="Проверить связь (TCP)"><RefreshCw className={probing ? "spin" : ""} /></button>
+        <button type="button" onClick={startEdit} title="Переименовать или изменить адрес"><Pencil /></button>
+        <Toggle value={!module.hidden} onChange={(enabled) => setConfig((config) => setModuleHidden(config, module.id, !enabled))} label="Включён" title={ENABLED_TITLE} />
       </div>
     </div>
   );
@@ -120,7 +194,14 @@ function ModuleEditor({ draft, setDraft, defaultName, isNew, error, onSave, onCa
   );
 }
 
-function ModulesPanel({ modules, probes, probing, onProbe, setConfig, notify }: {
+/**
+ * The modules of one group: the two cameras, or the TCP devices the operator added. Every module can be
+ * switched off and back on, renamed and given another address; added ones can be removed.
+ */
+function ModulesPanel({ title, custom, modules, probes, probing, onProbe, setConfig, notify }: {
+  title: string;
+  /** Devices added by the operator (with «Добавить»), as opposed to the cameras. */
+  custom: boolean;
   modules: ModuleView[];
   probes: Record<string, ProbeResult>;
   probing: boolean;
@@ -128,17 +209,15 @@ function ModulesPanel({ modules, probes, probing, onProbe, setConfig, notify }: 
   setConfig: SetConfig;
   notify: Notify;
 }) {
-  const [showHidden, setShowHidden] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState<ModuleDraft>({ kind: "tcp", name: "", ip: "", port: "" });
-  const visible = modules.filter((module) => !module.hidden);
-  const hiddenCount = modules.length - visible.length;
-  const online = visible.filter((module) => probes[module.id]?.connected).length;
+  const rows = modules.filter((module) => (custom ? !module.builtin : module.kind === "camera"));
+  const enabled = rows.filter((module) => !module.hidden);
+  const online = enabled.filter((module) => probes[module.id]?.connected).length;
   const customCount = modules.filter((module) => !module.builtin).length;
   const isNew = editing === "new";
   const editingModule = modules.find((module) => module.id === editing);
   const error = editing ? validateModuleDraft(draft, editingModule?.builtin ?? false) : null;
-  const rows = modules.filter((module) => showHidden || !module.hidden);
 
   const startAdd = () => {
     setDraft({ kind: "tcp", name: "", ip: "", port: String(MODULE_PRESETS.tcp.port) });
@@ -159,21 +238,19 @@ function ModulesPanel({ modules, probes, probing, onProbe, setConfig, notify }: 
   return (
     <div className="modules-panel">
       <div className="panel-head">
-        <strong>Модули устройств</strong>
-        <span className="muted">на связи {online} из {visible.length}</span>
+        <strong>{title}</strong>
+        <span className="muted">на связи {online} из {enabled.length} включённых</span>
         <div className="spacer" />
-        {hiddenCount > 0 && (
-          <button className={`chip ${showHidden ? "active" : ""}`} onClick={() => setShowHidden((value) => !value)} type="button">
-            {showHidden ? <Eye /> : <EyeOff />} Скрытые · {hiddenCount}
-          </button>
-        )}
         <button className="chip" onClick={onProbe} type="button" disabled={probing}>
           <RefreshCw className={probing ? "spin" : ""} /> Опросить
         </button>
-        <button className="chip primary" onClick={startAdd} type="button" disabled={isNew || customCount >= MAX_CUSTOM_MODULES}>
-          <Plus /> Добавить модуль
-        </button>
+        {custom && (
+          <button className="chip primary" onClick={startAdd} type="button" disabled={isNew || customCount >= MAX_CUSTOM_MODULES}>
+            <Plus /> Добавить модуль
+          </button>
+        )}
       </div>
+      {custom && rows.length === 0 && !isNew && <p className="hint">Здесь TCP-устройства, которые вы добавите сами (проверка связи по адресу и порту). Поворотка, дальномер и реле — на своих вкладках, камеры — на вкладке «Камеры».</p>}
       <div className="module-grid">
         {isNew && <ModuleEditor draft={draft} setDraft={setDraft} isNew error={error} onSave={commit} onCancel={() => setEditing(null)} />}
         {rows.map((module) =>
@@ -185,7 +262,7 @@ function ModulesPanel({ modules, probes, probing, onProbe, setConfig, notify }: 
               module={module}
               probe={probes[module.id]}
               onEdit={() => startEdit(module)}
-              onToggleHidden={() => setConfig((config) => setModuleHidden(config, module.id, !module.hidden))}
+              onToggleEnabled={(on) => setConfig((config) => setModuleHidden(config, module.id, !on))}
               onRemove={() => {
                 setConfig((config) => removeModule(config, module.id));
                 notify(`Модуль «${module.name}» удалён`);
@@ -536,6 +613,324 @@ function RangefinderPanel({ config, setConfig, status, onRange, onContinuous, on
   );
 }
 
+const STATE_TEXT: Record<AlignmentView["state"], string> = {
+  off: "выключено",
+  noPicture: "нужны живые картинки обеих камер в окне",
+  searching: "поиск совпадения…",
+  noMatch: "картинки не совпадают",
+  measuring: "картинки найдены, оси ещё не сведены",
+  aligned: "СВЕДЕНО",
+};
+
+/**
+ * Alignment of the axes by the pictures: the thermal picture is searched in the optical one by its edges. The
+ * numbers here are what the search finds right now; the settings are what decides «aligned».
+ */
+function AlignmentPanel({ config, setConfig, alignment }: { config: AppConfig; setConfig: SetConfig; alignment: AlignmentView }) {
+  const settings = config.alignment;
+  const patch = (update: Partial<AlignmentConfig>) => setConfig((current) => ({ ...current, alignment: { ...current.alignment, ...update } }));
+  const optical = moduleName(config, "camera1");
+  const thermal = moduleName(config, "camera2");
+  const score = alignment.score;
+  return (
+    <div className="alignment-panel">
+      <div className="alignment-state">
+        <div className="panel-head">
+          <strong>Сведение осей</strong>
+          <Toggle value={settings.enabled} onChange={(enabled) => patch({ enabled })} label="Вкл" title="Режим сведения осей (кнопка «Сведение» вверху)" />
+        </div>
+        <div className={`alignment-verdict ${alignment.state}`}>{STATE_TEXT[alignment.state]}</div>
+        <div className="alignment-numbers">
+          <span title={`Где точка прицела ${thermal} лежит в картинке ${optical} относительно её прицела, px видео ${optical}`}>ΔX / ΔY <b>{alignment.error ? `${signed(alignment.error.dx)} / ${signed(alignment.error.dy)}` : "—"}</b></span>
+          <span title="Корреляция границ двух картинок; ниже порога картинки считаются несовпадающими">совпадение <b>{score !== null ? score.toFixed(2) : "—"}</b></span>
+          <span title={`Пикселей ${optical} на пиксель ${thermal}: зависит от зума ${optical}`}>масштаб <b>{alignment.scale !== null ? `×${alignment.scale.toFixed(2)}` : "—"}</b></span>
+          <span title="Время последнего расчёта">{alignment.ms !== null ? `${Math.round(alignment.ms)} мс` : ""}</span>
+        </div>
+        <div className="bar" title="Совпадение картинок; метка — порог"><i style={{ width: `${Math.max(0, Math.min(1, score ?? 0)) * 100}%` }} /><b style={{ left: `${settings.minScore * 100}%` }} /></div>
+      </div>
+      <div className="alignment-settings">
+        <NumberField label="Допуск, px" className="compact" value={settings.tolerancePx} min={ALIGNMENT_LIMITS.tolerancePx[0]} max={ALIGNMENT_LIMITS.tolerancePx[1]} title={`Насколько близко точка прицела ${thermal} должна лежать к прицелу ${optical}, px видео ${optical}`} onChange={(tolerancePx) => patch({ tolerancePx })} />
+        <NumberField label="Держать, мс" integer className="compact" value={settings.stableMs} min={ALIGNMENT_LIMITS.stableMs[0]} max={ALIGNMENT_LIMITS.stableMs[1]} title="Сколько оси должны оставаться в допуске, чтобы считаться сведёнными" onChange={(stableMs) => patch({ stableMs })} />
+        <NumberField label="Порог совпадения" className="compact" value={settings.minScore} min={ALIGNMENT_LIMITS.minScore[0]} max={ALIGNMENT_LIMITS.minScore[1]} title="Корреляция границ, ниже которой картинки не считаются совпавшими (0…1). Шум несвязанных картинок около 0,15, хорошее совпадение 0,5…0,9" onChange={(minScore) => patch({ minScore })} />
+        <NumberField label="Масштаб от" className="compact" value={settings.scaleMin} min={ALIGNMENT_LIMITS.scale[0]} max={ALIGNMENT_LIMITS.scale[1]} title={`Пикселей ${optical} на пиксель ${thermal}, нижняя граница поиска`} onChange={(scaleMin) => patch({ scaleMin })} />
+        <NumberField label="до" className="compact" value={settings.scaleMax} min={ALIGNMENT_LIMITS.scale[0]} max={ALIGNMENT_LIMITS.scale[1]} title="Верхняя граница поиска масштаба: чем уже диапазон, тем быстрее и надёжнее" onChange={(scaleMax) => patch({ scaleMax })} />
+        <div className="setting-line"><span>Сигнал при сведении</span><Toggle value={settings.sound} onChange={(sound) => patch({ sound })} title="Короткий звуковой сигнал, когда оси сведены" /></div>
+      </div>
+      <p className="hint alignment-help">
+        Картинки {optical} и {thermal} накладываются по границам предметов (углы зданий, рамы, мишень): яркость и цвет не сравниваются, поэтому подходят и «чёрный», и «белый горячий». Нужны чёткие границы, которые видят обе камеры, и приблизительно сходные поля зрения (зум {optical}). Как только точка прицела {thermal} в картинке {optical} ляжет к её прицелу ближе допуска и задержится, статус станет белым «СВЕДЕНО» и прозвучит сигнал.
+      </p>
+    </div>
+  );
+}
+
+const POLL_MS = 1000;
+const FLAG_COLUMNS: { key: keyof RelayChannelFlags; label: string; title: string }[] = [
+  { key: "nc", label: "NC", title: "Нормально замкнутый выход: контакт замкнут, пока выход выключен" },
+  { key: "vpol", label: "VPol", title: "Контроль переполюсовки" },
+  { key: "vrange", label: "VRange", title: "Контроль напряжения питания" },
+  { key: "temp", label: "Temp", title: "Контроль температуры" },
+];
+const ZONE_COLUMNS: { key: keyof RelayZones; label: string }[] = [
+  { key: "normal", label: "норма" },
+  { key: "overheat", label: "перегрев" },
+  { key: "overcool", label: "переохл." },
+];
+const HYSTERESIS_TITLE = "Гистерезис: температура, при которой защита выключает выход, и при которой включает снова (как хранит плата, °C)";
+
+/**
+ * The relay board: its three outputs, what it measures and reports, and its settings (the BtWorks «RelayX»
+ * window). The gateway serves one client at a time, so polling holds the port while this tab is open; the
+ * link is given back when the tab closes or polling is switched off.
+ */
+function RelayPanel({ config, setConfig, notify }: {
+  config: AppConfig;
+  setConfig: SetConfig;
+  notify: Notify;
+}) {
+  const { relayIp: ip, relayPort: port, relayAddress: address } = config;
+  const target = relayTarget(config);
+  const name = moduleName(config, "relay");
+  /** The «Включён» switch next to the tabs: a module that is off is not polled and gets no commands. */
+  const enabled = !config.hiddenModules.includes("relay");
+  const [status, setStatus] = useState<RelayStatus | null>(null);
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const [polling, setPolling] = useState(true);
+  const [info, setInfo] = useState<RelayInfo | null>(null);
+  /** What the board holds, and what the operator is editing. */
+  const [board, setBoard] = useState<RelaySettings | null>(null);
+  const [draft, setDraft] = useState<RelaySettings | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  /** Written into the board's working memory but not stored: lost at power-off. */
+  const [unsaved, setUnsaved] = useState(false);
+  const [armed, confirmWrite] = useConfirm();
+
+  useEffect(() => {
+    if (!polling || !enabled) {
+      setStatus(null);
+      return;
+    }
+    let stopped = false;
+    let timer: number | undefined;
+    const tick = async () => {
+      try {
+        const next = await relayStatus({ ip, port, address });
+        if (!stopped) {
+          setStatus(next);
+          setLinkError(null);
+        }
+      } catch (error) {
+        if (!stopped) {
+          setStatus(null);
+          setLinkError(String(error));
+        }
+      }
+      if (!stopped) timer = window.setTimeout(() => void tick(), POLL_MS);
+    };
+    void tick();
+    return () => {
+      stopped = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+      void relayRelease();
+    };
+  }, [polling, enabled, ip, port, address]);
+
+  const load = async () => {
+    setBusy("read");
+    try {
+      const value = await relayInfo(target);
+      const settings = await relaySettingsRead(target);
+      setInfo(value);
+      setBoard(settings);
+      setDraft(settings);
+    } catch (error) {
+      setLinkError(String(error));
+      notify(`${name}: ${String(error)}`, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+  // Opening the panel reads the board (nothing is written or switched).
+  useEffect(() => {
+    if (enabled) void load();
+  }, [enabled, ip, port, address]);
+
+  const switchChannel = async (index: number) => {
+    const on = !(status?.channels[index].on ?? false);
+    setBusy(`channel${index}`);
+    try {
+      const next = await relayChannel(target, index + 1, on);
+      setStatus(next);
+      setLinkError(null);
+      if (next.channels[index].on !== on) notify(`${name}: канал ${index + 1} остался «${next.channels[index].on ? "включён" : "выключен"}» — плата не выполнила команду`, "error");
+    } catch (error) {
+      setLinkError(String(error));
+      notify(`${name}: ${String(error)}`, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const allOff = async () => {
+    setBusy("all");
+    try {
+      setStatus(await relayAllOff(target));
+      setLinkError(null);
+      notify(`${name}: все каналы выключены`);
+    } catch (error) {
+      setLinkError(String(error));
+      notify(`${name}: ${String(error)}`, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const write = async () => {
+    if (!draft) return;
+    setBusy("write");
+    try {
+      const result = await relaySettingsWrite(target, draft);
+      setBoard(result.settings);
+      setDraft(result.settings);
+      setUnsaved(true);
+      if (result.mismatches.length) notify(`${name}: плата приняла не всё как записано — ${result.mismatches.join("; ")}`, "error");
+      else notify(`${name}: записано в плату — сохраните в память, иначе настройки сбросятся при выключении`);
+    } catch (error) {
+      notify(`${name}: ${String(error)}`, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const save = async () => {
+    setBusy("save");
+    try {
+      await relaySettingsSave(target);
+      setUnsaved(false);
+      notify(`${name}: настройки сохранены в память платы`);
+    } catch (error) {
+      notify(`${name}: ${String(error)}`, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const edit = (change: (settings: RelaySettings) => RelaySettings) => setDraft((current) => (current ? change(current) : current));
+  const problem = draft ? relayProblem(draft) : null;
+  const dirty = draft !== null && !sameSettings(draft, board);
+  const linkText = status ? "связь" : linkError ? "нет связи" : "—";
+
+  return (
+    <div className="relay-panel">
+      <div className="relay-control">
+        <div className="panel-head">
+          <strong>{name}</strong>
+          <span className={`link-dot ${status ? "on" : linkError ? "off" : ""}`} title={linkError ?? undefined}>{linkText}</span>
+          <code>{ip}:{port}</code>
+        </div>
+        <div className="relay-channels">
+          {RELAY_CHANNELS.map((index) => {
+            const channel = status?.channels[index];
+            const note = status ? channelNote(status, index, board?.channels[index].temp ?? false) : null;
+            return (
+              <button
+                key={index}
+                type="button"
+                className={`relay-channel ${channel?.on ? "on" : ""} ${note?.fault ? "fault" : ""}`}
+                disabled={!status || busy !== null}
+                aria-pressed={channel?.on ?? false}
+                onClick={() => void switchChannel(index)}
+                title={status ? `Канал ${index + 1}: ${channel?.on ? "включён" : "выключен"} · нажмите, чтобы ${channel?.on ? "выключить" : "включить"}${note ? ` · ${note.hint}` : ""}` : "Нет связи с платой"}
+              >
+                <span>Канал {index + 1}</span>
+                <strong>{channel ? (channel.on ? "ВКЛ" : "ВЫКЛ") : "—"}</strong>
+                <small className={note && !note.fault ? "info" : ""}>{note?.text ?? ""}</small>
+              </button>
+            );
+          })}
+        </div>
+        <div className="relay-readout">
+          <span title="Напряжение на входе 1"><b>{status ? status.voltage.toFixed(2) : "—"}</b> В</span>
+          <span title="Температура платы"><b>{status ? status.temperature.toFixed(2) : "—"}</b> °C</span>
+          <button type="button" className="chip danger" onClick={() => void allOff()} disabled={!status || busy !== null} title="Выключить все три выхода"><Square /> Все выкл</button>
+        </div>
+        <p className="hint" title={linkError ?? undefined}>{!enabled ? "модуль выключен · переключатель «Включён» вверху" : linkError ?? (status ? `защиты — ${protectionLine(status)}` : polling ? "ожидание ответа платы…" : "опрос выключен · порт свободен")}</p>
+      </div>
+      <div className="relay-settings">
+        <div className="panel-head">
+          <strong>Настройки платы</strong>
+          <span className="muted" title={info ? `Тип прошивки ${hex(info.typeId, 4)}` : undefined}>{info ? `прошивка ${info.version} · ${hex(info.typeId)}` : ""}</span>
+          {unsaved && <span className="relay-unsaved" title="Записано в рабочую память платы; без сохранения пропадёт при выключении питания">не сохранено в память</span>}
+          <div className="spacer" />
+          <NumberField label="Адрес Pelco-D" integer className="compact" min={RELAY_LIMITS.address[0]} max={RELAY_LIMITS.address[1]} value={address} title="Адрес платы (8-битный переключатель на плате)" onChange={(value) => setConfig((current) => ({ ...current, relayAddress: Math.round(Math.min(RELAY_LIMITS.address[1], Math.max(RELAY_LIMITS.address[0], value))) }))} />
+          <Toggle value={polling} onChange={setPolling} label="Опрос" title="Опрос раз в секунду держит порт шлюза (он пускает одного клиента): пока включён, BtWorks и ProjectorOPU не подключатся" />
+          <button type="button" className="chip" onClick={() => void load()} disabled={busy !== null} title="Прочитать настройки из платы (правки в таблице пропадут)"><RefreshCw className={busy === "read" ? "spin" : ""} /> Прочитать</button>
+          <button type="button" className={`chip ${armed ? "armed" : "primary"}`} onClick={() => confirmWrite(() => void write())} disabled={!draft || busy !== null || problem !== null} title={problem ?? "Записать настройки в плату: пороги раньше флагов защит. Без сохранения в память пропадут при выключении"}>
+            {armed ? "Записать — да?" : "Записать в плату"}
+          </button>
+          <button type="button" className="chip" onClick={() => void save()} disabled={busy !== null || !board} title="Сохранить текущие настройки платы в её энергонезависимую память">В память платы</button>
+        </div>
+        {draft ? (
+          <>
+            <table className="relay-table">
+              <thead>
+                <tr>
+                  <th />
+                  <th colSpan={FLAG_COLUMNS.length}>Защиты</th>
+                  <th colSpan={ZONE_COLUMNS.length} className="group" title="Температура, при которой выходу разрешено быть включённым">Включение разрешено при</th>
+                  <th colSpan={2} className="group" title={HYSTERESIS_TITLE}>Перегрев, °C</th>
+                  <th colSpan={2} className="group" title={HYSTERESIS_TITLE}>Переохлаждение, °C</th>
+                </tr>
+                <tr>
+                  <th />
+                  {FLAG_COLUMNS.map((column) => <th key={column.key} title={column.title}>{column.label}</th>)}
+                  {ZONE_COLUMNS.map((column, position) => <th key={column.key} className={position === 0 ? "group" : ""}>{column.label}</th>)}
+                  <th className="group" title={HYSTERESIS_TITLE}>выкл</th><th title={HYSTERESIS_TITLE}>вкл</th>
+                  <th className="group" title={HYSTERESIS_TITLE}>выкл</th><th title={HYSTERESIS_TITLE}>вкл</th>
+                </tr>
+              </thead>
+              <tbody>
+                {RELAY_CHANNELS.map((index) => (
+                  <tr key={index}>
+                    <th>Канал {index + 1}</th>
+                    {FLAG_COLUMNS.map((column) => (
+                      <td key={column.key}>
+                        <input type="checkbox" checked={draft.channels[index][column.key]} aria-label={`Канал ${index + 1}: ${column.label}`} title={column.title} onChange={(event) => edit((settings) => ({ ...settings, channels: setAt(settings.channels, index, { [column.key]: event.target.checked } as Partial<RelayChannelFlags>) }))} />
+                      </td>
+                    ))}
+                    {ZONE_COLUMNS.map((column, position) => (
+                      <td key={column.key} className={position === 0 ? "group" : ""}>
+                        <input type="checkbox" checked={draft.zones[index][column.key]} aria-label={`Канал ${index + 1}: включение при ${column.label}`} onChange={(event) => edit((settings) => ({ ...settings, zones: setAt(settings.zones, index, { [column.key]: event.target.checked } as Partial<RelayZones>) }))} />
+                      </td>
+                    ))}
+                    {(["overheat", "overcool"] as const).flatMap((zone) =>
+                      (["off", "on"] as const).map((side) => (
+                        <td key={`${zone}-${side}`} className={side === "off" ? "group" : ""}>
+                          <NumberField integer className="compact" min={RELAY_LIMITS.celsius[0]} max={RELAY_LIMITS.celsius[1]} value={draft[zone][index][side]} onChange={(value) => edit((settings) => ({ ...settings, [zone]: setAt(settings[zone], index, { [side]: value }) }))} />
+                        </td>
+                      )),
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            <div className="relay-globals">
+              <NumberField label="Порог переполюсовки, В" integer className="compact" min={RELAY_LIMITS.byte[0]} max={RELAY_LIMITS.byte[1]} value={draft.vpolOffV} title="VPol off, V" onChange={(vpolOffV) => edit((settings) => ({ ...settings, vpolOffV }))} />
+              <NumberField label="Номинал питания, В" integer className="compact" min={RELAY_LIMITS.byte[0]} max={RELAY_LIMITS.byte[1]} value={draft.vrangeV} title="VRange, V" onChange={(vrangeV) => edit((settings) => ({ ...settings, vrangeV }))} />
+              <NumberField label="Отклонение: выкл, %" integer className="compact" min={RELAY_LIMITS.byte[0]} max={RELAY_LIMITS.byte[1]} value={draft.voltageOffPercent} title="Voltage off, %: гистерезис напряжения" onChange={(voltageOffPercent) => edit((settings) => ({ ...settings, voltageOffPercent }))} />
+              <NumberField label="вкл, %" integer className="compact" min={RELAY_LIMITS.byte[0]} max={RELAY_LIMITS.byte[1]} value={draft.voltageOnPercent} title="Voltage on, %: гистерезис напряжения" onChange={(voltageOnPercent) => edit((settings) => ({ ...settings, voltageOnPercent }))} />
+              {dirty && <span className="relay-dirty">есть неотправленные правки</span>}
+              {dirty && <button type="button" className="chip" onClick={() => setDraft(board)} title="Вернуть значения, которые держит плата">Отменить правки</button>}
+              {problem && <span className="form-error">{problem}</span>}
+            </div>
+          </>
+        ) : (
+          <p className="hint">{busy === "read" ? "чтение настроек платы…" : "настройки не прочитаны — нет связи с платой"}</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function TestsPanel({ config, setConfig, modules, testLog, onRecords, onProbeResults, onReport, notify }: {
   config: AppConfig;
   setConfig: SetConfig;
@@ -598,11 +993,31 @@ function TestsPanel({ config, setConfig, modules, testLog, onRecords, onProbeRes
     }
   };
 
+  const relayName = moduleName(config, "relay");
+  /** Version, temperature, voltage and status are read; no output is switched. */
+  const relayPoll = async () => {
+    setRunning("relay-poll");
+    try {
+      const board = relayTarget(config);
+      const info = await relayInfo(board);
+      const record = relayPollRecord(await relayStatus(board), info);
+      onRecords([record]);
+      notify(`${relayName} · опрос платы: ${record.detail}`, record.ok ? "info" : "error");
+    } catch (error) {
+      onRecords([{ moduleId: "relay", kind: "selftest", ok: false, detail: `ошибка связи · ${String(error)}`, at: new Date().toISOString() }]);
+      notify(`${relayName} · ${String(error)}`, "error");
+    } finally {
+      // The gateway serves one client: give the port back.
+      void relayRelease();
+      setRunning(null);
+    }
+  };
+
   return (
     <div className="tests-panel">
       <div className="panel-head">
         <strong>Проверки</strong>
-        <span className="test-counts" title="Для протокола нужны TCP-проверки всех показанных модулей и самодиагностика поворотки и дальномера">
+        <span className="test-counts" title="Для протокола нужны TCP-проверки всех показанных модулей, самодиагностика поворотки и дальномера и опрос платы реле">
           <b className="pass">✓ {passed}</b> <b className="fail">✗ {failed}</b> <b>— {pending}</b>
         </span>
         <div className="spacer" />
@@ -638,6 +1053,11 @@ function TestsPanel({ config, setConfig, modules, testLog, onRecords, onProbeRes
                 {module.id === "rangefinder" && (
                   <button type="button" onClick={() => void rangefinderTest()} disabled={running !== null} title="Встроенный тест модуля: один импульс лазера (класс 1, безопасен для глаз)">
                     Самодиагностика
+                  </button>
+                )}
+                {module.id === "relay" && (
+                  <button type="button" onClick={() => void relayPoll()} disabled={running !== null} title="Прочитать версию, температуру, напряжение и статус защит; выходы не переключаются">
+                    Опрос платы
                   </button>
                 )}
               </div>
@@ -738,7 +1158,7 @@ function RecordPanel({ config, setConfig, control }: { config: AppConfig; setCon
   );
 }
 
-export function SystemDrawer({ tab, setTab, config, setConfig, modules, probes, probing, onProbe, onProbeResults, testLog, onTestRecords, onReport, jog, rocking, recording, rangefinder, onRange, onRangeContinuous, notify, onClose }: {
+export function SystemDrawer({ tab, setTab, config, setConfig, modules, probes, probing, onProbe, onProbeResults, testLog, onTestRecords, onReport, jog, rocking, recording, rangefinder, alignment, onRange, onRangeContinuous, notify, onClose }: {
   tab: SystemTab;
   setTab: (tab: SystemTab) => void;
   config: AppConfig;
@@ -755,11 +1175,13 @@ export function SystemDrawer({ tab, setTab, config, setConfig, modules, probes, 
   rocking: RockingEvent | null;
   recording: RecordingControl;
   rangefinder: RangefinderStatus;
+  alignment: AlignmentView;
   onRange: () => void;
   onRangeContinuous: (on: boolean) => void;
   notify: Notify;
   onClose: () => void;
 }) {
+  const device = modules.find((module) => module.id === DEVICE_TABS[tab]);
   return (
     <section className="system-drawer" aria-label="Система">
       <nav className="system-tabs">
@@ -769,16 +1191,20 @@ export function SystemDrawer({ tab, setTab, config, setConfig, modules, probes, 
             {item.label}
           </button>
         ))}
+        {device && <ModuleStrip key={device.id} module={device} probe={probes[device.id]} setConfig={setConfig} onProbeResults={onProbeResults} notify={notify} />}
         <button className="close-system" onClick={onClose} type="button" title="Свернуть">
           <ChevronUp />
         </button>
       </nav>
       <div className="system-body">
-        {tab === "summary" && <ModulesPanel modules={modules} probes={probes} probing={probing} onProbe={onProbe} setConfig={setConfig} notify={notify} />}
+        {tab === "cameras" && <ModulesPanel title="Камеры" custom={false} modules={modules} probes={probes} probing={probing} onProbe={onProbe} setConfig={setConfig} notify={notify} />}
+        {tab === "devices" && <ModulesPanel title="Прочие устройства" custom modules={modules} probes={probes} probing={probing} onProbe={onProbe} setConfig={setConfig} notify={notify} />}
         {tab === "platform" && <PlatformPanel config={config} setConfig={setConfig} jog={jog} rocking={rocking} notify={notify} />}
         {tab === "rangefinder" && (
           <RangefinderPanel config={config} setConfig={setConfig} status={rangefinder} onRange={onRange} onContinuous={onRangeContinuous} onRecords={onTestRecords} notify={notify} />
         )}
+        {tab === "relay" && <RelayPanel config={config} setConfig={setConfig} notify={notify} />}
+        {tab === "alignment" && <AlignmentPanel config={config} setConfig={setConfig} alignment={alignment} />}
         {tab === "tests" && (
           <TestsPanel config={config} setConfig={setConfig} modules={modules} testLog={testLog} onRecords={onTestRecords} onProbeResults={onProbeResults} onReport={onReport} notify={notify} />
         )}

@@ -222,10 +222,23 @@ export interface TestRecord {
   at: string;
 }
 
+/**
+ * Alignment of the optical axis of CAM 01 with the thermal axis of CAM 02 by laying the two pictures over each
+ * other: the thermal picture is searched in the optical one by its edges (src/registration.ts).
+ */
 export interface AlignmentConfig {
   enabled: boolean;
+  /** The axes count as aligned when the thermal axis point lies within this many CAM 01 video pixels of its reticle. */
   tolerancePx: number;
+  /** … and stays there this long. */
   stableMs: number;
+  /** Correlation of the two edge maps below which the pictures are taken as not matching (0…1). */
+  minScore: number;
+  /** Optical pixels per thermal pixel searched; depends on the zoom of CAM 01. */
+  scaleMin: number;
+  scaleMax: number;
+  /** A short beep when the pictures come together. */
+  sound: boolean;
 }
 
 export type RangefinderTargetMode = "first" | "last" | "multi";
@@ -314,6 +327,83 @@ export interface RangefinderStatus {
   history: RangeReading[];
 }
 
+/** Protection flags of one relay channel. */
+export interface RelayChannelFlags {
+  /** Normally closed. */
+  nc: boolean;
+  /** Reverse-voltage control. */
+  vpol: boolean;
+  /** Supply-voltage control. */
+  vrange: boolean;
+  /** Temperature control. */
+  temp: boolean;
+}
+
+/** Temperature zones: as a setting, where the output may be on; as a status, where the channel's temperature is. */
+export interface RelayZones {
+  normal: boolean;
+  overheat: boolean;
+  overcool: boolean;
+}
+
+/** Thresholds as the board keeps them: the value that switches the output off and the one that switches it on again. */
+export interface RelayHysteresis {
+  off: number;
+  on: number;
+}
+
+/** What the operator can set on the board (the BtWorks «Settings» tab); three entries per list, channel 1 first. */
+export interface RelaySettings {
+  channels: RelayChannelFlags[];
+  zones: RelayZones[];
+  /** Reverse-voltage threshold, V. */
+  vpolOffV: number;
+  /** Nominal supply voltage, V. */
+  vrangeV: number;
+  /** Deviation from nominal that switches off / on again, %. */
+  voltageOffPercent: number;
+  voltageOnPercent: number;
+  /** °C. */
+  overheat: RelayHysteresis[];
+  overcool: RelayHysteresis[];
+}
+
+export interface RelayChannelStatus {
+  on: boolean;
+  error: boolean;
+  /** The temperature check of this output failed. */
+  tempError: boolean;
+}
+
+export interface RelayStatus {
+  channels: RelayChannelStatus[];
+  voltageCheck: boolean;
+  voltageError: boolean;
+  polarityCheck: boolean;
+  polarityError: boolean;
+  zones: RelayZones[];
+  /** °C. */
+  temperature: number;
+  /** V. */
+  voltage: number;
+  word: number;
+  zonesWord: number;
+}
+
+export interface RelayInfo {
+  /** Answer to «firmware type»: the program or the bootloader. */
+  typeId: number;
+  version: string;
+}
+
+export interface RelayWriteResult {
+  /** What the board holds after the write. */
+  settings: RelaySettings;
+  /** Parts the board did not take as written; empty when everything is as written. */
+  mismatches: string[];
+  echoes: number;
+}
+
 /** Which video panes are shown; a hidden camera keeps streaming (recording, measuring). */
 export type VideoView = "both" | "camera1" | "camera2";
 
@@ -330,6 +420,8 @@ export interface AppConfig {
   rangefinder: RangefinderConfig;
   relayIp: string;
   relayPort: number;
+  /** Pelco-D address of the relay board (0–255; the 8-bit switch on it). */
+  relayAddress: number;
   modules: DeviceModule[];
   hiddenModules: string[];
   /** Operator-chosen names for built-in devices (id → name); missing means the default name. */

@@ -22,13 +22,16 @@ import { PaletteFilters, ThermalLayer } from "./ThermalLayer";
 import { paletteFilter } from "./thermal";
 import { Countdown } from "./ui";
 import { SplitRecorder, type SplitSource, type SplitStatus } from "./splitRecorder";
-import { axisError, signed, within, type AxisError, type TargetFix } from "./alignment";
+import { beep, signed, type AlignmentView } from "./alignment";
+import { useAlignment } from "./useAlignment";
 
 type Drawer = "camera1" | "camera2" | null;
 type Notice = { text: string; tone: "info" | "error" };
 
 const PROBE_INTERVAL_MS = 5000;
 const NOTICE_MS = 5000;
+/** The configuration is written this long after the last change (typing a field is one write, not one per key). */
+const AUTOSAVE_MS = 600;
 /** A camera in error looks for a replacement in the network at most this often. */
 const REPLACE_SEARCH_MS = 20_000;
 /** A wheel event this large is one notch (Chromium on Windows reports 100 px per notch). */
@@ -54,7 +57,7 @@ function noSignalReason(video: VideoStats): string {
   }
 }
 
-const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, restartKey, video, onVideoStats, measure, onTarget, onThermalSpots, onThermal, hidden, alone, onView, range, sight, bosCapture }: {
+const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, restartKey, video, onVideoStats, onCanvas, onThermalSpots, onThermal, hidden, alone, onView, range, sight, bosCapture }: {
   camera: CameraConfig;
   /** Changing it captures a new BOS reference (thermal pane in schlieren mode). */
   bosCapture: number;
@@ -73,8 +76,7 @@ const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, resta
   restartKey: number;
   video: VideoStats;
   onVideoStats: (id: CameraConfig["id"], stats: VideoStats) => void;
-  measure: boolean;
-  onTarget: (id: CameraConfig["id"], fix: TargetFix | null) => void;
+  onCanvas: (id: CameraConfig["id"], canvas: HTMLCanvasElement | null) => void;
   onThermalSpots: (id: CameraConfig["id"], spots: ThermalSpot[]) => void;
   onThermal: (id: CameraConfig["id"], readings: ThermalReadings | null) => void;
 }) {
@@ -143,8 +145,7 @@ const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, resta
         active={streaming}
         restartKey={restartKey}
         onStats={onVideoStats}
-        measure={measure}
-        onTarget={onTarget}
+        onCanvas={onCanvas}
         palette={thermal ? camera.thermal.palette : "camera"}
         bos={thermal && camera.thermal.bos.enabled ? camera.thermal.bos : null}
         bosCapture={bosCapture}
@@ -238,25 +239,33 @@ function ProductTitle({ value, onChange }: { value: string; onChange: (value: st
   );
 }
 
-interface AlignmentView {
-  state: "off" | "noTarget" | "reference" | "measuring" | "aligned";
-  optical: AxisError | null;
-  reference: AxisError | null;
-}
-
-function alignmentLabel(config: AppConfig, view: AlignmentView): string {
-  const reference = moduleName(config, "camera2");
+function alignmentLabel(view: AlignmentView): string {
   switch (view.state) {
     case "off":
       return "СВЕДЕНИЕ ВЫКЛ";
-    case "noTarget":
-      return view.reference ? `МИШЕНЬ НЕ НАЙДЕНА В ${moduleName(config, "camera1")}` : `МИШЕНЬ НЕ НАЙДЕНА В ${reference}`;
-    case "reference":
-      return `НАВЕДИТЕ ${reference}: ${signed(view.reference!.dx)} / ${signed(view.reference!.dy)}`;
+    case "noPicture":
+      return "СВЕДЕНИЕ · НУЖНЫ ОБЕ КАРТИНКИ";
+    case "searching":
+      return "СВЕДЕНИЕ · ПОИСК СОВПАДЕНИЯ";
+    case "noMatch":
+      return "КАРТИНКИ НЕ СОВПАДАЮТ";
     case "measuring":
-      return "СВЕДЕНИЕ · ИЗМЕРЕНИЕ";
+      return view.error ? `СВЕДЕНИЕ · ${signed(view.error.dx)} / ${signed(view.error.dy)}` : "СВЕДЕНИЕ · ИЗМЕРЕНИЕ";
     case "aligned":
       return "СВЕДЕНО";
+  }
+}
+
+function alignmentHint(config: AppConfig, view: AlignmentView): string {
+  const { tolerancePx, stableMs, minScore } = config.alignment;
+  const base = `Картинки ${moduleName(config, "camera1")} и ${moduleName(config, "camera2")} накладываются по границам предметов; сведено, когда точка прицела ${moduleName(config, "camera2")} в картинке ${moduleName(config, "camera1")} ближе ${tolerancePx} px к её прицелу в течение ${stableMs} мс.`;
+  switch (view.state) {
+    case "noMatch":
+      return `${base} Совпадения нет${view.score !== null ? ` (лучшее ${view.score.toFixed(2)} при пороге ${minScore})` : ""}: нужны чёткие границы, видимые обеими камерами, и приблизительно совпадающие поля зрения.`;
+    case "noPicture":
+      return `${base} Нужны обе камеры в окне и живое видео.`;
+    default:
+      return base;
   }
 }
 
@@ -301,9 +310,9 @@ function StatusBar({ config, modules, probes, video, alignment, rocking, notice,
           <span>RANGE</span>
           <strong className={rangeLabel(rangefinder.reading)?.stale ? "stale" : ""}>{rangefinder.reading ? formatMetres(mainTarget(rangefinder.reading)?.distance) : "—"}</strong>
         </div>
-        <div className="metric delta" title={`Ошибка ${moduleName(config, "camera1")} относительно прицела, px видео`}>
+        <div className="metric delta" title={`Где точка прицела ${moduleName(config, "camera2")} лежит в картинке ${moduleName(config, "camera1")} относительно её прицела, px видео ${moduleName(config, "camera1")}`}>
           <span>ΔX/ΔY</span>
-          <strong>{alignment.optical ? `${signed(alignment.optical.dx)} / ${signed(alignment.optical.dy)}` : "—"}</strong>
+          <strong>{alignment.error ? `${signed(alignment.error.dx)} / ${signed(alignment.error.dy)}` : "—"}</strong>
         </div>
       </div>
       <div className="module-chips">
@@ -320,10 +329,10 @@ function StatusBar({ config, modules, probes, video, alignment, rocking, notice,
       <div className={`notice ${notice?.tone ?? ""}`} title={notice?.text}>{notice?.text}</div>
       <div
         className={`align-state ${config.alignment.enabled ? "on" : ""} ${alignment.state === "aligned" ? "aligned" : ""}`}
-        title={`Мишень ищется как самое горячее пятно. ${moduleName(config, "camera2")} — эталон: сначала наведите мишень в его прицел. Допуск ±${config.alignment.tolerancePx} px в течение ${config.alignment.stableMs} мс.`}
+        title={alignmentHint(config, alignment)}
       >
         <Crosshair />
-        {alignmentLabel(config, alignment)}
+        {alignmentLabel(alignment)}
       </div>
     </footer>
   );
@@ -334,7 +343,7 @@ export default function App() {
   const [savedSnapshot, setSavedSnapshot] = useState<string | null>(null);
   const [drawer, setDrawer] = useState<Drawer>(null);
   const [systemOpen, setSystemOpen] = useState(false);
-  const [systemTab, setSystemTab] = useState<SystemTab>("summary");
+  const [systemTab, setSystemTab] = useState<SystemTab>("platform");
   const [probes, setProbes] = useState<Record<string, ProbeResult>>({});
   const [probing, setProbing] = useState(false);
   const [split, setSplit] = useState(50);
@@ -570,7 +579,7 @@ export default function App() {
   const [rangingAt, setRangingAt] = useState<number | null>(null);
   const rangingRef = useRef(rangingAt);
   rangingRef.current = rangingAt;
-  // Hiding the rangefinder in the summary stops only connecting at start; ranging after a D-pad move has its
+  // Switching the rangefinder off stops only connecting at start; ranging after a D-pad move has its
   // own switch, and whatever the operator asks for still works and shows on the crosshair.
   const sendTargetMode = useCallback((automatic: boolean) => {
     const { rangefinderIp: ip, rangefinderPort: port, rangefinder: settings, hiddenModules } = configRef.current;
@@ -658,16 +667,45 @@ export default function App() {
     if (rangefinderRef.current.continuous) rangeContinuous(false);
   }, [jog, rangeContinuous]);
 
-  const saveAll = useCallback(async () => {
-    const current = configRef.current;
-    try {
+  // Writes go one after another and each writes the configuration as it is when its turn comes, so the
+  // last write is always the latest state.
+  const saveChain = useRef<Promise<void>>(Promise.resolve());
+  const writeConfig = useCallback(() => {
+    const write = saveChain.current.then(async () => {
+      const current = configRef.current;
       await persistConfig(current);
       setSavedSnapshot(JSON.stringify(current));
+    });
+    saveChain.current = write.catch(() => undefined);
+    return write;
+  }, []);
+
+  const saveAll = useCallback(async () => {
+    try {
+      await writeConfig();
       notify("Конфигурация сохранена");
     } catch (error) {
       notify(`Конфигурация не сохранена: ${String(error)}`, "error");
     }
-  }, [notify]);
+  }, [notify, writeConfig]);
+
+  // Settings save themselves: AUTOSAVE_MS after the last change. A failure is reported once, not on every change.
+  const autosaveError = useRef<string | null>(null);
+  useEffect(() => {
+    if (savedSnapshot === null || JSON.stringify(config) === savedSnapshot) return;
+    const timer = window.setTimeout(() => {
+      writeConfig()
+        .then(() => {
+          autosaveError.current = null;
+        })
+        .catch((error) => {
+          const message = String(error);
+          if (autosaveError.current !== message) notify(`Конфигурация не сохранена: ${message}`, "error");
+          autosaveError.current = message;
+        });
+    }, AUTOSAVE_MS);
+    return () => window.clearTimeout(timer);
+  }, [config, savedSnapshot, notify, writeConfig]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -714,24 +752,11 @@ export default function App() {
     return search;
   }, []);
 
-  const savedRef = useRef(savedSnapshot);
-  savedRef.current = savedSnapshot;
-  /** Puts a found camera into a slot and saves just that change: other unsaved edits stay unsaved. */
+  /** Puts a found camera into a slot; the autosave writes it. */
   const adoptCamera = useCallback(async (id: CameraConfig["id"], camera: FoundCamera) => {
     // The fallback path belonged to the previous camera; the new one names its own over ONVIF.
-    const patch: Partial<CameraConfig> = { ip: camera.ip, onvifPort: camera.port, streamAuto: true, streamPath: "" };
-    patchCamera(id, patch);
-    const saved = savedRef.current;
-    if (saved === null) return;
-    const stored = JSON.parse(saved) as AppConfig;
-    stored.cameras = stored.cameras.map((item) => (item.id === id ? { ...item, ...patch } : item)) as AppConfig["cameras"];
-    try {
-      await persistConfig(stored);
-      setSavedSnapshot(JSON.stringify(stored));
-    } catch (error) {
-      notify(`Конфигурация не сохранена: ${String(error)}`, "error");
-    }
-  }, [notify, patchCamera]);
+    patchCamera(id, { ip: camera.ip, onvifPort: camera.port, streamAuto: true, streamPath: "" });
+  }, [patchCamera]);
 
   /**
    * A camera that stopped answering is replaced by the one new ONVIF camera in the network, so a
@@ -804,25 +829,15 @@ export default function App() {
     }
   }, [config.cameras, video, loaded, streamOverride, findReplacement]);
 
-  const [targets, setTargets] = useState<Record<CameraConfig["id"], TargetFix | null>>({ camera1: null, camera2: null });
-  const onTarget = useCallback((id: CameraConfig["id"], fix: TargetFix | null) => {
-    setTargets((current) => (current[id] === fix ? current : { ...current, [id]: fix }));
+  // Alignment lays the pictures of the two cameras over each other: it reads the frames from their canvases.
+  const canvases = useRef<Record<CameraConfig["id"], HTMLCanvasElement | null>>({ camera1: null, camera2: null });
+  const onCanvas = useCallback((id: CameraConfig["id"], canvas: HTMLCanvasElement | null) => {
+    canvases.current[id] = canvas;
   }, []);
-  // Since when both errors have been within tolerance; «СВЕДЕНО» needs it to last `stableMs`.
-  const withinSince = useRef<number | null>(null);
-  const alignment = useMemo<AlignmentView>(() => {
-    const { enabled, tolerancePx, stableMs } = config.alignment;
-    const optical = axisError(targets.camera1, config.cameras[0].reticles);
-    const reference = axisError(targets.camera2, config.cameras[1].reticles);
-    const inside = enabled && within(reference, tolerancePx) && within(optical, tolerancePx);
-    if (!inside) withinSince.current = null;
-    else withinSince.current ??= performance.now();
-    if (!enabled) return { state: "off", optical: null, reference: null };
-    if (!optical || !reference) return { state: "noTarget", optical, reference };
-    if (!within(reference, tolerancePx)) return { state: "reference", optical, reference };
-    const held = withinSince.current !== null && performance.now() - withinSince.current >= stableMs;
-    return { state: held ? "aligned" : "measuring", optical, reference };
-  }, [config.alignment, config.cameras, targets]);
+  const onAligned = useCallback(() => {
+    if (configRef.current.alignment.sound) beep();
+  }, []);
+  const alignment = useAlignment({ config, canvases, live: { camera1: video.camera1.live, camera2: video.camera2.live }, onAligned });
   const restartStream = useCallback((id: CameraConfig["id"]) => {
     setRestartKeys((current) => ({ ...current, [id]: current[id] + 1 }));
   }, []);
@@ -948,8 +963,7 @@ export default function App() {
       restartKey={restartKeys[camera.id]}
       video={video[camera.id]}
       onVideoStats={onVideoStats}
-      measure={config.alignment.enabled}
-      onTarget={onTarget}
+      onCanvas={onCanvas}
       onThermalSpots={onThermalSpots}
       onThermal={onThermal}
       hidden={config.view !== "both" && config.view !== camera.id}
@@ -1036,7 +1050,12 @@ export default function App() {
           >
             <Target /> Дальномер
           </button>
-          <button className={config.alignment.enabled ? "active" : ""} onClick={() => setConfig((current) => ({ ...current, alignment: { ...current.alignment, enabled: !current.alignment.enabled } }))} type="button" title="Режим сведения осей">
+          <button
+            className={`${config.alignment.enabled ? "active" : ""} ${alignment.state === "aligned" ? "aligned" : ""}`}
+            onClick={() => setConfig((current) => ({ ...current, alignment: { ...current.alignment, enabled: !current.alignment.enabled } }))}
+            type="button"
+            title="Сведение осей по совмещению картинок · настройки: Система → Сведение"
+          >
             <AlignCenter /> Сведение
           </button>
           <button className={`${systemOpen && systemTab === "record" ? "active" : ""} ${recordingActive ? "recording" : ""}`} onClick={() => openSystem("record")} type="button" title={recordingActive ? "Идёт запись" : "Настройки записи"}>
@@ -1045,7 +1064,7 @@ export default function App() {
           <button className={systemOpen ? "active" : ""} onClick={() => setSystemOpen((open) => !open)} type="button" title="Модули, поворотка, тесты, запись">
             <PanelTopOpen /> Система
           </button>
-          <button className={`save ${dirty ? "dirty" : ""}`} onClick={() => void saveAll()} type="button" title={dirty ? "Есть несохранённые изменения · Ctrl+S" : "Сохранить конфигурацию · Ctrl+S"}>
+          <button className={`save ${dirty ? "dirty" : ""}`} onClick={() => void saveAll()} type="button" title={dirty ? "Изменения сохраняются…" : "Настройки сохраняются сами · Ctrl+S — сохранить сейчас"}>
             <Save />
             {dirty && <i />}
           </button>
@@ -1074,6 +1093,7 @@ export default function App() {
           rocking={rocking}
           recording={recordingControl}
           rangefinder={rangefinder}
+          alignment={alignment}
           onRange={rangeOnce}
           onRangeContinuous={rangeContinuous}
           notify={notify}
@@ -1086,7 +1106,7 @@ export default function App() {
           cameraDrawer(left, "left"),
           // Keyed and in a list with the drawers, so opening, closing or moving a drawer never
           // rebuilds the stage (that would reopen both streams).
-          <div key="stage" className={`video-stage ${config.view !== "both" ? "single" : ""}`} ref={stageRef} style={{ "--split": `${split}%` } as CSSProperties}>
+          <div key="stage" className={`video-stage ${config.view !== "both" ? "single" : ""} ${alignment.state === "aligned" ? "aligned" : ""}`} ref={stageRef} style={{ "--split": `${split}%` } as CSSProperties}>
             {pane(left)}
             <div className="split">
               <button className="split-grip" onPointerDown={beginSplitDrag} onDoubleClick={() => setSplit(50)} type="button" title="Перетащите · до края — скрыть камеру · двойной клик — поровну">

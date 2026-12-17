@@ -26,14 +26,14 @@ The dual-video surface supports a draggable divider and channel swapping. Video 
 
 ## Alignment behavior
 
-CAM 02 is the reference. The alignment subsystem should eventually calculate `deltaX`, `deltaY` and total pixel error. The default accepted rule is:
+CAM 02 is the reference. The alignment subsystem calculates `deltaX`, `deltaY` (CAM 01 video pixels) from the two pictures laid over each other. The default accepted rule is:
 
 - tolerance: 3 px;
 - stable duration: 1200 ms;
 - confirmation color: white;
 - if the error leaves tolerance before the timer finishes, reset the timer.
 
-Implemented as hot-target detection (`desktop/src/alignment.ts`): the brightest compact blob, sub-pixel centroid, error from the first enabled reticle centre in video pixels. Do not fake alignment telemetry when no target is found.
+Implemented by the pictures, not by temperature (`desktop/src/registration.ts`): edge maps of both frames are correlated over scale and shift, and the CAM 02 reticle point is mapped into the CAM 01 picture; see `AGENTS.md` for the details and what is verified. Do not fake alignment telemetry when the pictures do not match.
 
 ## Recording intent
 
@@ -45,12 +45,12 @@ Up to five profiles are saved. Each profile contains independent PAN/TILT min/ma
 
 ## Current state and next steps
 
-The former Python/PyQt client was removed in v0.2.0 (tag `v0.1.0` keeps it in git history). The Tauri client now has live RTSP video, ONVIF zoom/focus, pass-through and split recording with seekable MP4, hot-target alignment measurement and TL.0009 service control. Next vertical slices:
+The former Python/PyQt client was removed in v0.2.0 (tag `v0.1.0` keeps it in git history). The Tauri client now has live RTSP video, ONVIF zoom/focus, pass-through and split recording with seekable MP4, alignment by the pictures of the two cameras and TL.0009 service control. Next vertical slices:
 
 1. rangefinder commands (`desktop/docs/RANGEFINDER_PROTOCOL.md`) and live RANGE in the status bar;
-2. Relay X3 channels (`desktop/docs/RELAYX3_PROTOCOL.md`), verified on the device;
+2. Relay X3 (`desktop/docs/RELAYX3_PROTOCOL.md`): implemented and verified on the device (reading, output 1, writing settings, saving); protection flags are still to be tried on the board;
 3. live PAN/TILT telemetry from TL.0009 into the status bar and recording metadata;
-4. verification of split recording and alignment on a real heated target.
+4. verification of split recording, and of alignment on the stand once CAM 02 is focused and CAM 01 is zoomed to a similar field of view.
 
 ## Definition of a portable handoff
 

@@ -14,7 +14,7 @@ import type {
 import { BOS_LIMITS, BOS_REFERENCES, BOS_VIEWS } from "./bos";
 import { PALETTES, defaultThermal } from "./thermal";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export const OFF_STATS: VideoStats = { state: "off", fps: null, width: null, height: null, message: "", dropped: 0, live: false };
 export const MAX_CUSTOM_MODULES = 24;
@@ -78,7 +78,11 @@ export const MODULE_PRESETS: Record<DeviceKind, { label: string; protocol: strin
 export const clamp = (value: number, [min, max]: Range) => Math.min(max, Math.max(min, value));
 /** Must match rangefinder.rs: rate 1–10 Hz, continuous ranging 1–3600 s, range gate 10–20000 m. */
 export const RANGEFINDER_LIMITS = { frequencyHz: [1, 10], continuousSeconds: [5, 3600], gate: [10, 20000] } as const;
-export const SIGHT_LIMITS = { scale: [50, 250], brightness: [30, 100], offset: [-1000, 1000] } as const;
+/** Alignment search limits: tolerance in CAM 01 video pixels, hold time in ms, correlation, scale range of the search. */
+export const ALIGNMENT_LIMITS = { tolerancePx: [0.5, 50], stableMs: [200, 10000], minScore: [0.1, 0.9], scale: [0.2, 12] } as const;
+/** Must match relay.rs: Pelco-D address 0–255, volts and percents one unsigned byte, temperatures one signed byte. */
+export const RELAY_LIMITS = { address: [0, 255], byte: [0, 255], celsius: [-128, 127] } as const;
+export const SIGHT_LIMITS ={ scale: [50, 250], brightness: [30, 100], offset: [-1000, 1000] } as const;
 /** Rangefinder sights with the colour each one starts in. */
 export const SIGHT_STYLES: { value: RangeSightStyle; label: string; color: string; title: string }[] = [
   { value: "tactical", label: "Тактический", color: "#ffffff", title: "Mil-dot: тонкий крест с разрывом, mil-точки, толстые штанги" },
@@ -131,8 +135,10 @@ export function createDefaultConfig(): AppConfig {
       rangeAfterJog: true,
       sight: { enabled: false, style: "box", color: "#ffffff", scale: 100, brightness: 100, offsets: { camera1: { x: 0, y: 0 }, camera2: { x: 0, y: 0 } } },
     },
-    relayIp: "192.168.127.254",
+    // The relay board sits behind the TL.0009's RS-485 gateway (port 9762, one client at a time).
+    relayIp: "192.168.1.115",
     relayPort: 9762,
+    relayAddress: 1,
     modules: [],
     hiddenModules: [],
     moduleNames: {},
@@ -153,7 +159,7 @@ export function createDefaultConfig(): AppConfig {
     })),
     recording: { camera1: true, camera2: true, directory: "", format: "mp4", layout: "separate", splitReticles: true, splitThermal: true, stopAfterMinutes: 0, segmentMinutes: 30, includeMetadata: true, includeEncryptedSecrets: false },
     report: { serialNumber: "", operator: "" },
-    alignment: { enabled: false, tolerancePx: 3, stableMs: 1200 },
+    alignment: { enabled: false, tolerancePx: 3, stableMs: 1200, minScore: 0.3, scaleMin: 0.2, scaleMax: 6, sound: true },
   };
 }
 
@@ -282,6 +288,10 @@ export function migrateConfig(stored: unknown): AppConfig {
   // Schema 4: TL.0009 answers the service protocol only on 9760 (verified on the device; 9761/9762 stay silent).
   const storedSchema = typeof stored.schemaVersion === "number" ? stored.schemaVersion : 0;
   if (storedSchema < 2 || (storedSchema < 4 && config.platformPort === 9762)) config.platformPort = 9760;
+  // Schema 5: the relay answers on the TL.0009's RS-485 port (192.168.1.115:9762, verified on the board); the old
+  // factory fallback 192.168.127.254 is replaced, a deliberately chosen address is kept.
+  if (storedSchema < 5 && config.relayIp === "192.168.127.254" && config.relayPort === 9762) config.relayIp = "192.168.1.115";
+  config.relayAddress = Math.round(clamp(config.relayAddress, RELAY_LIMITS.address));
   // Only fragmented MP4 is implemented; an older «mkv» choice would otherwise look honoured.
   config.recording.format = "mp4";
   if (!["separate", "split", "both"].includes(config.recording.layout)) config.recording.layout = "separate";
@@ -298,6 +308,13 @@ export function migrateConfig(stored: unknown): AppConfig {
   for (const id of ["camera1", "camera2"] as const) {
     sight.offsets[id] = { x: Math.round(clamp(sight.offsets[id].x, SIGHT_LIMITS.offset)), y: Math.round(clamp(sight.offsets[id].y, SIGHT_LIMITS.offset)) };
   }
+  const alignment = config.alignment;
+  alignment.tolerancePx = clamp(alignment.tolerancePx, ALIGNMENT_LIMITS.tolerancePx);
+  alignment.stableMs = Math.round(clamp(alignment.stableMs, ALIGNMENT_LIMITS.stableMs));
+  alignment.minScore = clamp(alignment.minScore, ALIGNMENT_LIMITS.minScore);
+  alignment.scaleMin = clamp(alignment.scaleMin, ALIGNMENT_LIMITS.scale);
+  alignment.scaleMax = clamp(alignment.scaleMax, ALIGNMENT_LIMITS.scale);
+  if (alignment.scaleMin >= alignment.scaleMax) [alignment.scaleMin, alignment.scaleMax] = [0.2, 6];
   config.recording.stopAfterMinutes = Math.round(clamp(config.recording.stopAfterMinutes, [0, 1440]));
   config.recording.includeEncryptedSecrets = false;
   config.schemaVersion = SCHEMA_VERSION;
