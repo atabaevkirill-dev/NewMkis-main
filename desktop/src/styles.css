@@ -137,16 +137,15 @@ input[type="color"] { width: 24px; height: 20px; padding: 1px; border-radius: 3p
 .test-row strong { min-width: 0; font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .test-result { min-width: 0; color: var(--muted); font: 500 10px var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.platform-panel { height: 100%; display: grid; grid-template-columns: 250px 1fr; gap: 10px; }
+.platform-panel { height: 100%; display: grid; grid-template-columns: 330px 1fr; gap: 10px; }
 .jog-block, .rocking-block { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 6px; padding: 6px 9px; border: 1px solid var(--line-soft); border-radius: 6px; background: var(--surface-2); }
-.jog-block .panel-head code { margin-left: auto; color: #aab2bd; font: 500 10px var(--mono); }
+.jog-block .panel-head code { margin-left: auto; margin-right: 6px; color: #aab2bd; font: 500 10px var(--mono); }
 .jog-row { display: flex; align-items: center; gap: 12px; }
-.jog-grid { display: grid; grid-template-columns: repeat(3, 30px); grid-auto-rows: 26px; gap: 3px; }
-.jog-speeds { flex: 1; display: flex; flex-direction: column; gap: 5px; }
-.jog-grid button, .video-dpad button { padding: 0; border: 1px solid #343b46; border-radius: 4px; background: #171c23; color: #e4e9ef; font-size: 10px; touch-action: none; user-select: none; }
-.jog-grid button:hover, .video-dpad button:hover { border-color: #8d98a6; background: #252b34; }
-.jog-grid button:active, .video-dpad button:active { color: #0c1015; background: #eef2f6; }
-.jog-grid .stop, .video-dpad .stop { color: var(--danger-text); border-color: rgba(255, 92, 101, .45); }
+/* Speeds on the left, the home position (⌂) on the right, the inversions under them. */
+.jog-speeds { flex: 1; min-width: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 5px 6px; }
+.jog-home { height: 20px; display: inline-flex; align-items: center; gap: 4px; padding: 0 7px; border: 1px solid var(--line); border-radius: 4px; background: #161a21; color: #c9d0d8; font-size: 10px; white-space: nowrap; }
+.jog-home:hover { border-color: #8d98a6; background: #252b34; }
+.jog-home svg { width: 11px; height: 11px; }
 .profile-tabs { display: flex; gap: 2px; }
 .profile-tabs button { width: 22px; height: 22px; padding: 0; border: 1px solid var(--line); border-radius: 3px; background: #171c23; color: #8e98a4; font-size: 10px; }
 .profile-tabs button.active { background: #e4e9ee; color: #0e1217; }
@@ -218,13 +217,171 @@ input[type="color"] { width: 24px; height: 20px; padding: 1px; border-radius: 3p
 .video-stage.aligned .video-pane::before { content: ""; position: absolute; inset: 0; z-index: 8; border: 3px solid #fff; box-shadow: inset 0 0 24px rgba(255, 255, 255, .35); pointer-events: none; animation: aligned-frame 1.6s ease-out forwards; }
 @keyframes aligned-frame { 0% { opacity: 1; } 60% { opacity: 1; } 100% { opacity: .0; } }
 .top-actions button.aligned { background: #fff; color: #0a0d10; border-color: #fff; }
+/* Thermal picture over CAM 01: above the video, under the reticles, so both axes stay visible. */
+.picture-overlay { position: absolute; z-index: 1; pointer-events: none; image-rendering: auto; transition: opacity .15s; }
+.overlay-wipe { position: absolute; top: 0; bottom: 0; z-index: 6; width: 14px; translate: -50% 0; cursor: ew-resize; touch-action: none; }
+.overlay-wipe::before { content: ""; position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; translate: -50% 0; background: rgba(255, 255, 255, .85); box-shadow: 0 0 0 1px rgba(0, 0, 0, .55), 0 0 12px rgba(255, 255, 255, .35); }
+.overlay-wipe i { position: absolute; top: 50%; left: 50%; width: 18px; height: 34px; translate: -50% -50%; border: 1px solid rgba(255, 255, 255, .85); border-radius: 9px; background: rgba(10, 13, 17, .85); box-shadow: 0 2px 10px rgba(0, 0, 0, .5); }
+.overlay-wipe i::before, .overlay-wipe i::after { content: ""; position: absolute; top: 50%; width: 0; height: 0; translate: 0 -50%; border: 4px solid transparent; }
+.overlay-wipe i::before { left: 1px; border-right-color: #fff; }
+.overlay-wipe i::after { right: 1px; border-left-color: #fff; }
+.overlay-badge { position: absolute; bottom: 10px; left: 10px; z-index: 6; padding: 3px 7px; border: 1px solid rgba(232, 237, 243, .28); border-radius: 4px; background: rgba(7, 9, 12, .72); color: #dfe5ec; font: 600 8px var(--mono); letter-spacing: .06em; text-transform: uppercase; pointer-events: none; }
+/* On the thermal pane its lower left corner shows camera errors. */
+.overlay-badge.on-camera2 { left: auto; right: 10px; }
 .reticle-layer { position: absolute; inset: 0; z-index: 2; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
 .camera-osd { position: absolute; top: 10px; left: 10px; z-index: 3; display: flex; align-items: center; gap: 10px; padding: 5px 8px; border: 1px solid rgba(255, 255, 255, .16); border-radius: 3px; background: rgba(3, 5, 6, .66); font: 500 9px var(--mono); }
 .camera-osd strong { font-size: 10px; }
 .camera-osd span { color: #bbc1c9; }
-.video-dpad { position: absolute; top: 50%; right: 14px; z-index: 6; display: grid; grid-template-columns: repeat(3, 28px); grid-auto-rows: 28px; gap: 3px; translate: 6px -50%; opacity: 0; pointer-events: none; transition: opacity .15s, translate .15s; }
-.video-pane:hover .video-dpad, .video-dpad:focus-within { translate: 0 -50%; opacity: 1; pointer-events: auto; }
-.video-dpad button { border-color: rgba(191, 201, 213, .42); background: rgba(13, 16, 21, .82); box-shadow: 0 2px 10px rgba(0, 0, 0, .32); backdrop-filter: blur(6px); }
+/* The D-pad waits behind the pane's right edge (the pane clips it) and slides out from behind it, like
+   from behind a curtain, while the pointer is over the picture; a soft shade marks the edge it comes from. */
+.video-dpad { position: absolute; top: 50%; right: 10px; z-index: 6; translate: calc(100% + 16px) -50%; pointer-events: none; transition: translate .18s cubic-bezier(.4, 0, 1, 1); }
+.video-pane:hover .video-dpad, .video-dpad:focus-within { translate: 0 -50%; pointer-events: auto; transition: translate .34s cubic-bezier(.18, 1.25, .4, 1); }
+.dpad-curtain { position: absolute; top: 0; right: 0; bottom: 0; z-index: 5; width: 140px; background: linear-gradient(to left, rgba(4, 6, 9, .5), rgba(4, 6, 9, .18) 55%, transparent); border-right: 1px solid rgba(220, 228, 236, .22); opacity: 0; pointer-events: none; transition: opacity .25s; }
+.video-pane:hover .dpad-curtain, .video-pane:has(.video-dpad:focus-within) .dpad-curtain { opacity: 1; }
+/* Right-button dial: segments lit from above around a glossy knob; white glow for what is on, amber for what runs. */
+.radial-catcher { position: absolute; inset: 0; z-index: 9; }
+/* While the dial is open the D-pad stays behind its curtain. */
+.video-pane.ring-open .video-dpad { translate: calc(100% + 16px) -50%; }
+.video-pane.ring-open .dpad-curtain { opacity: 0; }
+.radial { position: absolute; z-index: 10; width: 0; height: 0; pointer-events: none; }
+.dial-level { position: absolute; left: 0; top: 0; animation: dial-in .32s cubic-bezier(.2, 1.15, .35, 1) backwards; }
+.dial-shadow { position: absolute; border-radius: 50%; background: #0a0c0f; box-shadow: 0 16px 36px rgba(0, 0, 0, .62), 0 0 0 1px rgba(255, 255, 255, .05); pointer-events: none; }
+.dial-seg {
+  position: absolute; padding: 0; border: 0; border-radius: 0; color: #c7cfd8; cursor: pointer; pointer-events: auto;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0) 36%, rgba(255, 255, 255, .045) 62%, rgba(0, 0, 0, .3) 100%), linear-gradient(180deg, #454a53 0%, #2c3036 46%, #1b1e22 100%);
+  animation: seg-in .34s cubic-bezier(.2, 1.2, .4, 1) backwards;
+  transition: translate .15s cubic-bezier(.2, 1.4, .4, 1), background .12s, color .12s;
+}
+.radial.gesture .dial-seg { pointer-events: none; }
+.dial-seg.d-hot, .radial.open .dial-seg:hover { translate: var(--dx) var(--dy); color: #15181c; background: radial-gradient(circle, rgba(255, 255, 255, 0) 40%, rgba(255, 255, 255, .4) 100%), linear-gradient(180deg, #fcfbf8 0%, #e5e2dc 50%, #c3bfb7 100%); }
+.dial-seg.d-off { color: rgba(199, 207, 216, .34); cursor: not-allowed; }
+.dial-seg.d-off.d-hot, .radial.open .dial-seg.d-off:hover { color: rgba(21, 24, 28, .42); }
+.dial-seg.d-danger { color: #ff6d60; }
+.dial-seg.d-danger.d-hot, .radial.open .dial-seg.d-danger:hover { color: #fff; background: linear-gradient(180deg, #ff8b7e, #e0463a 58%, #a3271f); }
+.dial-seg.d-accent { color: #f6b867; }
+.dial-seg.d-accent.d-hot, .radial.open .dial-seg.d-accent:hover { color: #1d1306; background: linear-gradient(180deg, #ffd8a0, #f0a64a 56%, #b4701d); }
+.dial-seg.d-on .seg-icon { color: #fff; filter: drop-shadow(0 0 3px rgba(255, 255, 255, .95)) drop-shadow(0 0 9px rgba(190, 220, 255, .6)); }
+.dial-seg.d-on.d-hot .seg-icon, .radial.open .dial-seg.d-on:hover .seg-icon { color: #15181c; filter: none; }
+.seg-face { position: absolute; display: grid; justify-items: center; gap: 3px; translate: -50% -50%; pointer-events: none; }
+.seg-icon { display: grid; place-items: center; height: 20px; }
+.seg-icon svg { width: 17px; height: 17px; }
+.seg-label { max-width: 100%; overflow: hidden; font: 600 7.5px/1.15 var(--mono); letter-spacing: .05em; text-overflow: ellipsis; text-transform: uppercase; white-space: nowrap; opacity: .85; }
+.dial-seg .figure { color: #f5f7f9; font: 700 14px/1 var(--mono); letter-spacing: -.02em; }
+.dial-seg .figure.long { font-size: 10.5px; }
+.dial-seg.d-hot .figure, .radial.open .dial-seg:hover .figure { color: #15181c; }
+.dial-seg .short, .card-icon .short { font: 700 11px/1 var(--mono); }
+.radial .swatch { display: block; width: 18px; height: 18px; border: 1px solid rgba(255, 255, 255, .75); border-radius: 50%; box-shadow: 0 0 0 1px rgba(0, 0, 0, .6), inset 0 1px 2px rgba(255, 255, 255, .35); }
+.dial-seg.d-option .swatch { width: 22px; height: 22px; }
+.radial .glyph { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
+.radial .glyph .solid { fill: currentColor; stroke: none; }
+.radial .glyph .bold { stroke-width: 2.6; }
+.radial .glyph .thin { stroke-width: .9; }
+.radial .tinted, .radial .digit { display: grid; place-items: center; }
+.radial .digit { font: 700 13px/1 var(--mono); }
+.dial-seg.d-hot .tinted, .radial.open .dial-seg:hover .tinted { color: #15181c !important; }
+.seg-led { position: absolute; width: 5px; height: 5px; translate: -50% -50%; border-radius: 50%; background: #07090b; box-shadow: inset 0 1px 1px rgba(0, 0, 0, .85), 0 1px 0 rgba(255, 255, 255, .1); pointer-events: none; }
+.dial-seg.d-on .seg-led { background: #fff; box-shadow: 0 0 4px #fff, 0 0 10px rgba(190, 220, 255, .85); }
+.dial-seg.d-live .seg-led { background: #f0a64a; box-shadow: 0 0 4px #f0a64a, 0 0 10px rgba(240, 166, 74, .85); animation: led-pulse 1.6s ease-in-out infinite; }
+.seg-more { position: absolute; width: 5px; height: 5px; translate: -50% -50%; border-top: 1.5px solid currentColor; border-right: 1.5px solid currentColor; opacity: .55; pointer-events: none; }
+.dial-lines { position: absolute; overflow: visible; pointer-events: none; }
+.dial-lines .groove { fill: none; stroke: #050607; stroke-width: 7; }
+.dial-lines .glow { transform-origin: 0 0; transition: rotate .28s cubic-bezier(.2, 1.3, .4, 1), opacity .15s; }
+.dial-lines .glow path { fill: none; stroke: #fff; stroke-width: 3; stroke-linecap: round; filter: drop-shadow(0 0 3px #fff) drop-shadow(0 0 8px rgba(190, 220, 255, .9)); }
+.dial-hub {
+  position: absolute; left: -28px; top: -28px; z-index: 1; width: 56px; height: 56px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; color: #2b2f35; cursor: pointer; pointer-events: auto;
+  background: radial-gradient(circle at 38% 26%, #ffffff, #dcdddf 36%, #a6a9af 72%, #6a6e75 100%);
+  box-shadow: 0 0 0 3px #121418, 0 0 0 4px rgba(255, 255, 255, .07), 0 10px 18px rgba(0, 0, 0, .7), inset 0 2px 2px rgba(255, 255, 255, .95), inset 0 -3px 5px rgba(0, 0, 0, .3);
+  animation: hub-in .32s cubic-bezier(.2, 1.3, .4, 1) backwards; transition: scale .12s;
+}
+.dial-hub::before { content: ""; position: absolute; inset: 9px; border-radius: 50%; background: radial-gradient(circle at 50% 32%, #fefefd, #e6e6e3 58%, #cdcdc9); box-shadow: inset 0 1px 3px rgba(0, 0, 0, .28), 0 1px 0 rgba(255, 255, 255, .9); }
+.dial-hub .notch, .dpad-hub .notch { position: absolute; inset: 0; rotate: var(--angle); transition: rotate .28s cubic-bezier(.2, 1.3, .4, 1); pointer-events: none; }
+.dial-hub .notch::before, .dpad-hub .notch::before { content: ""; position: absolute; top: 2px; left: 50%; width: 3px; height: 6px; translate: -50% 0; border-radius: 2px; background: #30353c; box-shadow: inset 0 1px 1px rgba(0, 0, 0, .6); }
+.dial-hub svg, .dial-hub strong, .dial-hub small { position: relative; z-index: 1; }
+.dial-hub svg { width: 16px; height: 16px; }
+.dial-hub { touch-action: none; }
+.dial-hub:hover { scale: 1.05; cursor: grab; }
+.dial-hub:active { scale: .95; cursor: grabbing; }
+.dial-hub.value { left: -33px; top: -33px; width: 66px; height: 66px; place-content: center; gap: 1px; }
+.dial-hub.value::before { inset: 10px; }
+.dial-hub.value strong { color: #14171b; font: 700 14px/1 var(--mono); letter-spacing: -.02em; }
+.dial-hub.value strong.long { font-size: 10.5px; }
+.dial-hub.value small { color: #555b63; font: 700 7px/1 var(--mono); letter-spacing: .06em; text-transform: uppercase; }
+.dial-knob { position: absolute; left: 0; top: 0; }
+.knob-ring { position: absolute; overflow: visible; cursor: grab; pointer-events: auto; touch-action: none; }
+.knob-ring:active { cursor: grabbing; }
+.knob-ring .bezel { fill: #14171b; stroke: rgba(255, 255, 255, .07); filter: drop-shadow(0 16px 30px rgba(0, 0, 0, .65)); }
+.knob-ring .groove { fill: #08090b; }
+.knob-ring .tick { fill: rgba(255, 255, 255, .085); transition: fill .08s; }
+.knob-ring .tick.lit { fill: #e3e8ee; filter: drop-shadow(0 0 2px rgba(255, 255, 255, .7)); }
+.knob-ring .tick.edge { fill: #fff; filter: drop-shadow(0 0 3px #fff) drop-shadow(0 0 9px rgba(190, 220, 255, .95)); }
+.knob-ring .needle { fill: none; stroke: #f0a64a; stroke-width: 3; stroke-linecap: round; filter: drop-shadow(0 0 3px rgba(240, 166, 74, .9)); }
+.knob-step { position: absolute; top: 47px; z-index: 1; width: 26px; height: 26px; display: grid; place-items: center; padding: 0; border: 1px solid rgba(255, 255, 255, .14); border-radius: 50%; background: linear-gradient(180deg, #41464e, #1c1f23); color: #e6eaee; box-shadow: 0 3px 8px rgba(0, 0, 0, .55), inset 0 1px 0 rgba(255, 255, 255, .12); cursor: pointer; pointer-events: auto; }
+.knob-step.minus { left: -41px; }
+.knob-step.plus { left: 15px; }
+.knob-step svg { width: 13px; height: 13px; }
+.knob-step:hover { background: linear-gradient(180deg, #fcfbf8, #c3bfb7); color: #15181c; }
+.knob-step:active { scale: .92; }
+.dial-leader { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+.dial-leader polyline { fill: none; stroke: rgba(235, 240, 245, .55); stroke-width: 1; }
+.dial-leader circle { fill: #fff; filter: drop-shadow(0 0 3px #fff); }
+.dial-card { position: absolute; display: flex; align-items: center; gap: 8px; padding: 7px 9px; translate: 0 -50%; border: 1px solid rgba(235, 240, 245, .16); border-radius: 8px; background: linear-gradient(180deg, rgba(50, 54, 61, .95), rgba(21, 23, 27, .95)); box-shadow: 0 10px 24px rgba(0, 0, 0, .55), inset 0 1px 0 rgba(255, 255, 255, .08); color: #eef2f5; pointer-events: none; animation: card-in .16s ease-out backwards; }
+.card-icon { display: grid; flex: none; place-items: center; width: 28px; height: 28px; border-radius: 7px; background: rgba(0, 0, 0, .4); box-shadow: inset 0 1px 2px rgba(0, 0, 0, .6), 0 1px 0 rgba(255, 255, 255, .06); color: #fff; }
+.card-icon svg { width: 15px; height: 15px; }
+.card-icon .figure { font: 700 9px/1 var(--mono); }
+.dial-card.d-on .card-icon { filter: drop-shadow(0 0 4px rgba(255, 255, 255, .7)); }
+.dial-card.d-danger .card-icon { color: #ff6d60; }
+.dial-card.d-accent .card-icon { color: #f6b867; }
+.card-text { display: grid; gap: 2px; min-width: 0; }
+.card-text strong { font: 700 8.5px/1.25 var(--mono); letter-spacing: .06em; text-transform: uppercase; overflow-wrap: anywhere; }
+.card-text em { color: #fff; font: 600 12px/1.15 var(--mono); font-style: normal; }
+.card-text small { color: #98a3af; font: 500 7.5px/1.3 var(--mono); letter-spacing: .02em; }
+.dial-card.d-off small { color: #f0a64a; }
+.radial-caption { position: absolute; left: 0; display: grid; justify-items: center; gap: 2px; padding: 4px 9px; translate: -50% 0; border: 1px solid rgba(232, 237, 243, .18); border-radius: 6px; background: rgba(7, 9, 12, .82); color: #f2f5f8; white-space: nowrap; pointer-events: none; animation: hub-in .2s ease-out backwards; }
+.radial-caption small { color: #fff; font: 700 8px var(--mono); letter-spacing: .08em; text-transform: uppercase; }
+.radial-caption span { color: #98a3af; font: 500 7.5px var(--mono); letter-spacing: .04em; }
+/* The D-pad as a dial in the same style: hold a segment to move (diagonals: both axes), the knob stops. */
+.dpad-ring { position: relative; flex: none; width: calc(var(--outer) * 2 + 12px); height: calc(var(--outer) * 2 + 12px); }
+.dpad-dial { position: absolute; left: 6px; top: 6px; filter: drop-shadow(0 8px 16px rgba(0, 0, 0, .55)); }
+.dpad-disc { position: absolute; inset: 0; border-radius: 50%; background: #0a0c0f; box-shadow: 0 0 0 1px rgba(255, 255, 255, .06); }
+.dpad-seg {
+  position: absolute; inset: 0; padding: 0; border: 0; border-radius: 0; color: #d6dde5; cursor: pointer; touch-action: none; user-select: none;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0) 36%, rgba(255, 255, 255, .045) 62%, rgba(0, 0, 0, .3) 100%), linear-gradient(180deg, #454a53 0%, #2c3036 46%, #1b1e22 100%);
+  transition: background .1s, color .1s;
+}
+.dpad-seg.diagonal { color: #9aa4af; }
+.dpad-seg:hover { color: #fff; background: radial-gradient(circle, rgba(255, 255, 255, 0) 36%, rgba(255, 255, 255, .07) 62%, rgba(0, 0, 0, .25) 100%), linear-gradient(180deg, #565c66 0%, #363b42 46%, #22262b 100%); }
+.dpad-seg.held, .dpad-seg:active { color: #15181c; background: radial-gradient(circle, rgba(255, 255, 255, 0) 40%, rgba(255, 255, 255, .4) 100%), linear-gradient(180deg, #fcfbf8 0%, #e5e2dc 50%, #c3bfb7 100%); }
+.dpad-arrow { position: absolute; width: 0; height: 0; translate: -50% -50%; border-right: 5px solid transparent; border-bottom: 7px solid currentColor; border-left: 5px solid transparent; pointer-events: none; }
+.dpad-seg.diagonal .dpad-arrow { scale: .72; }
+.dpad-lines { position: absolute; overflow: visible; pointer-events: none; }
+.dpad-lines .groove { fill: none; stroke: #050607; stroke-width: 5; }
+.dpad-lines .glow { transform-origin: 0 0; transition: rotate .2s cubic-bezier(.2, 1.3, .4, 1), opacity .12s; }
+.dpad-lines .glow path { fill: none; stroke: #fff; stroke-width: 2.5; stroke-linecap: round; filter: drop-shadow(0 0 3px #fff) drop-shadow(0 0 7px rgba(190, 220, 255, .9)); }
+.dpad-hub {
+  position: absolute; left: 50%; top: 50%; width: 34px; height: 34px; display: grid; place-items: center; padding: 0; translate: -50% -50%; border: 0; border-radius: 50%; color: #e5484d; cursor: pointer;
+  background: radial-gradient(circle at 38% 26%, #ffffff, #dcdddf 36%, #a6a9af 72%, #6a6e75 100%);
+  box-shadow: 0 0 0 2px #121418, 0 6px 12px rgba(0, 0, 0, .6), inset 0 2px 2px rgba(255, 255, 255, .95), inset 0 -2px 4px rgba(0, 0, 0, .3);
+  transition: scale .1s;
+}
+.dpad-hub::before { content: ""; position: absolute; inset: 6px; border-radius: 50%; background: radial-gradient(circle at 50% 32%, #fefefd, #e6e6e3 58%, #cdcdc9); box-shadow: inset 0 1px 2px rgba(0, 0, 0, .28); }
+.dpad-hub svg { position: relative; z-index: 1; width: 10px; height: 10px; fill: currentColor; }
+.dpad-hub:hover { scale: 1.07; }
+.dpad-hub:active { scale: .93; }
+.dpad-ring.panel .dpad-hub { width: 30px; height: 30px; }
+.dpad-ring.panel .dpad-hub::before { inset: 5px; }
+.dpad-extras button { position: absolute; bottom: 0; width: 24px; height: 24px; display: grid; place-items: center; padding: 0; border: 1px solid rgba(255, 255, 255, .14); border-radius: 50%; background: linear-gradient(180deg, #41464e, #1c1f23); color: #e6eaee; box-shadow: 0 3px 8px rgba(0, 0, 0, .55), inset 0 1px 0 rgba(255, 255, 255, .12); cursor: pointer; }
+.dpad-extras button:first-child { left: 0; }
+.dpad-extras button:last-child { right: 0; }
+.dpad-extras button:hover:not(:disabled) { background: linear-gradient(180deg, #fcfbf8, #c3bfb7); color: #15181c; }
+.dpad-extras button:disabled { cursor: progress; opacity: .6; }
+.dpad-extras svg { width: 12px; height: 12px; }
+.dpad-extras svg.busy { animation: dpad-busy .9s ease-in-out infinite alternate; }
+@keyframes dial-in { from { rotate: -30deg; scale: .78; opacity: 0; } }
+@keyframes seg-in { from { scale: .84; opacity: 0; } }
+@keyframes hub-in { from { scale: .4; opacity: 0; } }
+@keyframes card-in { from { opacity: 0; } }
+@keyframes led-pulse { 50% { opacity: .4; } }
+@keyframes dpad-busy { from { opacity: 1; } to { opacity: .25; } }
 .lens-indicator { position: absolute; top: 14px; left: 50%; z-index: 7; translate: -50% 0; padding: 5px 9px; border: 1px solid rgba(232, 237, 243, .38); border-radius: 4px; background: rgba(7, 9, 12, .76); color: #f2f5f8; font: 600 9px var(--mono); letter-spacing: .09em; pointer-events: none; }
 .no-signal { position: absolute; inset: 0; z-index: 3; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 0 24px; color: var(--muted); font: 500 10px var(--mono); text-align: center; pointer-events: none; }
 .no-signal strong { padding-left: .2em; color: #aab2bc; font-size: 15px; font-weight: 600; letter-spacing: .2em; }
@@ -235,6 +392,19 @@ input[type="color"] { width: 24px; height: 20px; padding: 1px; border-radius: 3p
 /* ---------- thermal overlay ---------- */
 .palette-filters { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
 .thermal-layer { position: absolute; z-index: 4; font-variant-numeric: tabular-nums; }
+/* Guide lines: above the thermal layer so they can be grabbed on CAM 02 too; only the lines take the mouse. */
+.guide-layer { position: absolute; z-index: 5; pointer-events: none; font-variant-numeric: tabular-nums; }
+.guide-layer .guide { position: absolute; pointer-events: auto; touch-action: none; }
+.guide-layer .guide.h { left: 0; right: 0; height: 9px; translate: 0 -50%; cursor: row-resize; }
+.guide-layer .guide.v { top: 0; bottom: 0; width: 9px; translate: -50% 0; cursor: col-resize; }
+.guide-layer .guide i { position: absolute; background: var(--guide-color); box-shadow: 0 0 0 1px rgba(0, 0, 0, .5); pointer-events: none; }
+.guide-layer .guide.h i { left: 0; right: 0; top: 4px; height: 1px; }
+.guide-layer .guide.v i { top: 0; bottom: 0; left: 4px; width: 1px; }
+.guide-layer .guide:hover i, .guide-layer .guide.dragging i { box-shadow: 0 0 0 1px rgba(0, 0, 0, .5), 0 0 5px var(--guide-color); }
+.guide-layer .guide span { position: absolute; padding: 1px 4px; border-radius: 2px; background: rgba(4, 6, 8, .72); color: var(--guide-color); font: 600 9px var(--mono); white-space: nowrap; opacity: 0; transition: opacity .12s; pointer-events: none; }
+.guide-layer .guide.h span { left: 6px; bottom: 7px; }
+.guide-layer .guide.v span { top: 6px; left: 8px; }
+.guide-layer .guide:hover span, .guide-layer .guide.dragging span { opacity: 1; }
 .thermal-layer .spot, .thermal-layer .extreme { position: absolute; width: 24px; height: 24px; translate: -50% -50%; }
 .thermal-layer .spot { padding: 0; border: 0; background: transparent; cursor: move; touch-action: none; }
 .thermal-layer .spot.dragging { cursor: grabbing; }
@@ -394,7 +564,7 @@ input[type="color"] { width: 24px; height: 20px; padding: 1px; border-radius: 3p
 .range-test .fail { color: var(--danger-text); }
 
 /* ---------- alignment: what the search finds, what decides «aligned» ---------- */
-.alignment-panel { height: 100%; display: grid; grid-template-columns: minmax(250px, 320px) minmax(220px, 300px) minmax(0, 1fr); gap: 16px; }
+.alignment-panel { height: 100%; display: grid; grid-template-columns: minmax(230px, 300px) minmax(200px, 270px) minmax(250px, 330px) minmax(250px, 320px) minmax(0, 1fr); gap: 14px; }
 .alignment-state, .alignment-settings { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .alignment-verdict { color: #8e98a4; font: 600 13px var(--mono); letter-spacing: .04em; text-transform: uppercase; }
 .alignment-verdict.measuring { color: #d4dae1; }
@@ -409,6 +579,29 @@ input[type="color"] { width: 24px; height: 20px; padding: 1px; border-radius: 3p
 .alignment-settings .number-field input { width: 64px; }
 .alignment-settings .setting-line { min-height: 22px; font-size: 10px; }
 .alignment-help { align-self: start; max-height: 100%; overflow-y: auto; scrollbar-width: thin; line-height: 1.45; font: 500 10px var(--sans); color: #7d8691; }
+/* Narrow windows: the explanation stays in the tooltip of «Сведение осей». */
+@media (max-width: 1440px) { .alignment-help { display: none; } }
+
+/* ---------- guide lines and crop of the optical picture ---------- */
+.guide-editor, .crop-editor { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 4px; }
+.guide-editor .panel-head .segmented { min-width: 0; }
+.guide-editor .segmented button { max-width: 74px; height: 20px; padding: 0 6px; overflow: hidden; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.guide-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; }
+.guide-actions .chip { height: 22px; padding: 0 7px; }
+.guide-actions .swatches { margin-left: auto; gap: 2px; }
+.guide-actions .swatches button { width: 14px; height: 14px; }
+.guide-actions .swatches input[type="color"] { width: 18px; height: 16px; }
+.guide-list { min-height: 0; flex: 1 1 auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 8px; align-content: start; overflow-y: auto; scrollbar-width: thin; }
+.guide-row { display: grid; grid-template-columns: 12px minmax(0, 1fr) 20px; align-items: center; gap: 4px; }
+.guide-row i { position: relative; width: 12px; height: 12px; color: #aab2bc; }
+.guide-row i::after { content: ""; position: absolute; background: currentColor; }
+.guide-row i.h::after { left: 0; right: 0; top: 5px; height: 2px; }
+.guide-row i.v::after { top: 0; bottom: 0; left: 5px; width: 2px; }
+.guide-row .number-field input { width: 100%; }
+.guide-row button { width: 20px; height: 20px; display: grid; place-items: center; padding: 0; border: 1px solid var(--line); border-radius: 3px; background: #161a21; color: #aab2bc; }
+.guide-row button svg { width: 10px; }
+.crop-editor .panel-head .chip { height: 22px; padding: 0 7px; }
+.crop-numbers b { color: #d7dce3; font-weight: 600; }
 
 /* ---------- relay board: outputs, readings, settings ---------- */
 .relay-panel { height: 100%; display: grid; grid-template-columns: minmax(240px, 290px) minmax(0, 1fr); gap: 14px; }

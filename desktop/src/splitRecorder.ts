@@ -1,9 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { drawReticles } from "./Reticle";
+import { cropRect, drawGuides } from "./frame";
 import { drawThermalOverlay } from "./thermal";
 import { drawRangeDisplay, type RangeDisplay } from "./rangefinder";
 import { drawRangeSight } from "./sightGeometry";
-import type { RangeSightConfig, ReticleConfig, ThermalConfig, ThermalReadings } from "./types";
+import type { CropConfig, GuideConfig, RangeSightConfig, ReticleConfig, ThermalConfig, ThermalReadings } from "./types";
 
 /** Encoders the webview may offer, best first; MP4/H.264 plays everywhere, WebM is the fallback. */
 const FORMATS = [
@@ -45,7 +46,15 @@ export interface SplitSource {
   range: { display: RangeDisplay; cx: number; cy: number; top: number; color: string } | null;
   /** Thermal overlay to burn in, with the latest temperatures, or null. */
   thermal: { config: ThermalConfig; readings: ThermalReadings | null } | null;
+  /** Guide lines over the picture, or null. */
+  guides: GuideConfig | null;
+  /** Centred crop shown on screen: only the kept part is recorded. */
+  crop: CropConfig;
 }
+
+/** Size of the picture a pane shows: its frame after the crop. */
+const shownSize = (source: SplitSource | null) =>
+  source ? { width: source.canvas.width * source.crop.width, height: source.canvas.height * source.crop.height } : { width: 0, height: 0 };
 
 export interface SplitStatus {
   state: "recording" | "stopped" | "error";
@@ -83,9 +92,11 @@ export class SplitRecorder {
   async start(): Promise<string> {
     const format = FORMATS.find((candidate) => MediaRecorder.isTypeSupported(candidate.mime));
     if (!format) throw new Error("WebView не поддерживает кодирование видео (MediaRecorder)");
-    const [left, right] = this.sources().map((source) => source?.canvas ?? null);
-    if (!left || !right || left.width < 16 || right.width < 16) throw new Error("для сплита нужны оба видеопотока");
-    // Both pictures scaled to one height; the width follows their aspect ratios.
+    const [leftSource, rightSource] = this.sources();
+    if (!leftSource || !rightSource || leftSource.canvas.width < 16 || rightSource.canvas.width < 16) throw new Error("для сплита нужны оба видеопотока");
+    // Both pictures (as cropped on screen) scaled to one height; the width follows their aspect ratios.
+    const left = shownSize(leftSource);
+    const right = shownSize(rightSource);
     const height = Math.min(MAX_HEIGHT, Math.max(left.height, right.height)) & ~1;
     const width = (Math.round((left.width * height) / left.height) + Math.round((right.width * height) / right.height) + 1) & ~1;
     this.canvas.width = width;
@@ -102,31 +113,35 @@ export class SplitRecorder {
     context.fillStyle = "#000";
     context.fillRect(0, 0, width, height);
     const [left, right] = this.sources();
-    const leftWidth = left && left.canvas.height ? Math.round((left.canvas.width * height) / left.canvas.height) : width / 2;
+    const leftShown = shownSize(left);
+    const leftWidth = leftShown.height ? Math.round((leftShown.width * height) / leftShown.height) : width / 2;
     // Each picture keeps its aspect ratio inside its slot, like object-fit: contain.
     const place = (source: SplitSource | null, x: number, slot: number) => {
       const video = source?.canvas;
       if (!source || !video || video.width === 0 || video.height === 0) return;
-      const scale = Math.min(slot / video.width, height / video.height);
-      const w = video.width * scale;
-      const h = video.height * scale;
+      // Only the part kept by the crop is drawn; the crop is centred, so mirroring keeps the same part.
+      const kept = cropRect(video, source.crop);
+      const scale = Math.min(slot / kept.width, height / kept.height);
+      const w = kept.width * scale;
+      const h = kept.height * scale;
       const left = x + (slot - w) / 2;
       const top = (height - h) / 2;
       context.save();
       context.filter = source.filter ?? "none";
       context.translate(left + (source.flipX ? w : 0), top + (source.flipY ? h : 0));
       context.scale(source.flipX ? -1 : 1, source.flipY ? -1 : 1);
-      context.drawImage(video, 0, 0, w, h);
+      context.drawImage(video, kept.left, kept.top, kept.width, kept.height, 0, 0, w, h);
       // Empty while a reference is being captured: the plain picture shows, as on screen.
       if (source.bos && source.bos.canvas.width === video.width && source.bos.canvas.height === video.height) {
         context.filter = "none";
         context.globalAlpha = source.bos.opacity;
-        context.drawImage(source.bos.canvas, 0, 0, w, h);
+        context.drawImage(source.bos.canvas, kept.left, kept.top, kept.width, kept.height, 0, 0, w, h);
       }
       context.restore();
       // Overlay settings are screen pixels over the displayed video: keep the same size relative to the picture.
       const rect = video.getBoundingClientRect();
       const shown = Math.min(rect.width / video.width, rect.height / video.height);
+      if (source.guides) drawGuides(context, source.guides, { left, top, width: w, height: h }, shown > 0 ? scale / shown : Math.max(1, h / 540));
       if (source.reticles && shown > 0) drawReticles(context, source.reticles, x + slot / 2, height / 2, scale / shown);
       if (source.sight && shown > 0) {
         const k = scale / shown;

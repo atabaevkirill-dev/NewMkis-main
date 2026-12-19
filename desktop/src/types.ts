@@ -138,6 +138,52 @@ export interface ThermalReadings {
   error: string | null;
 }
 
+/** Part of the frame shown, centred: fractions of the width and height kept (0.1…1; 1 = nothing cut off). */
+export interface CropConfig {
+  width: number;
+  height: number;
+}
+
+export type GuideAxis = "h" | "v";
+
+/** A guide line across the picture; `at` is a fraction of the picture as shown (0 top/left … 1 bottom/right). */
+export interface GuideLine {
+  axis: GuideAxis;
+  at: number;
+}
+
+/**
+ * Horizontal and vertical lines laid over the pictures at the same places in both panes, so the operator sees
+ * whether objects take the same part of the optical picture (its zoom and crop) as of the thermal one.
+ */
+export interface GuideConfig {
+  enabled: boolean;
+  /** Panes the lines are drawn on. */
+  panes: "both" | "camera1" | "camera2";
+  color: string;
+  opacity: number;
+  lines: GuideLine[];
+}
+
+/**
+ * One camera's picture laid over the other's, scaled by the fields of view, so the operator sees directly whether the
+ * two pictures coincide: the thermal picture (CAM 02) over the optical one (CAM 01), or the other way round.
+ */
+export interface ThermalOverlayConfig {
+  enabled: boolean;
+  /** The pane the other camera's picture lies over: camera1 shows the thermal picture over CAM 01, camera2 the reverse. */
+  target: "camera1" | "camera2";
+  /** blend: see-through by `opacity`; wipe: thermal right of a movable line; difference: what differs stays bright. */
+  mode: "blend" | "wipe" | "difference";
+  /** axes: the thermal axis on the optical one (their distance shows); match: where the alignment found the pictures meet. */
+  anchor: "axes" | "match";
+  opacity: number;
+  /** Optical video px per thermal video px, used while the alignment has not measured it (either direction). */
+  scale: number;
+  /** Position of the «шторка» line, fraction of the pane width. */
+  wipe: number;
+}
+
 export interface CameraConfig {
   id: "camera1" | "camera2";
   name: string;
@@ -156,6 +202,8 @@ export interface CameraConfig {
   flipX: boolean;
   /** Mirror the picture top ↔ bottom; with `flipX` it is a 180° turn. */
   flipY: boolean;
+  /** Centred crop of the picture on screen and in the split recording (used by the optical camera only). */
+  crop: CropConfig;
   /** One zoom step (wheel notch or button press), percent of the zoom range. */
   zoomStepPercent: number;
   /** One focus step, percent of the focus range. */
@@ -185,6 +233,9 @@ export interface JogConfig {
   invertTilt: boolean;
   panSpeed: number;
   tiltSpeed: number;
+  /** «Домой»: the position both axes go to (signed degrees, as in the rocking profiles). */
+  homePan: number;
+  homeTilt: number;
 }
 
 export interface RecordingConfig {
@@ -433,6 +484,8 @@ export interface AppConfig {
   recording: RecordingConfig;
   report: ReportConfig;
   alignment: AlignmentConfig;
+  guides: GuideConfig;
+  overlay: ThermalOverlayConfig;
 }
 
 export interface RockingEvent {

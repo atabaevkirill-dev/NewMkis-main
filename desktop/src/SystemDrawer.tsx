@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import type { Dispatch, ReactNode, SetStateAction } from "react";
-import { AlignCenter, Camera, Check, ChevronUp, CircleDot, Crosshair, FileText, FolderOpen, LocateFixed, Pencil, Play, Plug, Plus, Power, Radio, RefreshCw, Ruler, Square, Trash2, Video, X } from "lucide-react";
+import { AlignCenter, Camera, Check, ChevronUp, CircleDot, Crosshair, FileText, FolderOpen, House, LocateFixed, Pencil, Play, Plug, Plus, Power, Radio, RefreshCw, Ruler, Square, Trash2, Video, X } from "lucide-react";
 import { chooseRecordingDirectory, probeModules, rangefinderGates, rangefinderInfo, rangefinderSelfTest, relayAllOff, relayChannel, relayInfo, relayRelease, relaySettingsRead, relaySettingsSave, relaySettingsWrite, relayStatus, relayTarget, runPlatformSelfTest, startRockingProfile, stopRockingProfile } from "./api";
 import { describeCode, formatMetres, mainTarget, rangeLabel } from "./rangefinder";
 import { RELAY_CHANNELS, channelNote, hex, protectionLine, relayProblem, sameSettings, setAt } from "./relay";
 import { signed, type AlignmentView } from "./alignment";
+import { addGuide } from "./frame";
+import { CropEditor, GuideEditor } from "./FrameEditors";
 import {
   ALIGNMENT_LIMITS,
   DEFAULT_MODULE_NAMES,
@@ -30,8 +32,9 @@ import {
 import { moduleKinds, rangefinderSelfTestRecord, relayPollRecord, selfTestRecord, tcpRecord, testKey } from "./report";
 import { Countdown, NumberField, Toggle, useConfirm } from "./ui";
 import type { JogControl } from "./useJog";
+import { DpadRing } from "./DpadRing";
 import type { SplitStatus } from "./splitRecorder";
-import type { AlignmentConfig, AppConfig, CameraConfig, DeviceKind, ModuleView, Notify, ProbeResult, RangeOverlay, RangeSightConfig, RangeSightStyle, RangefinderConfig, RangefinderInfo, RangefinderSelfTest, RangefinderStatus, RangefinderTargetMode, RecordingConfig, RecordingEvent, RelayChannelFlags, RelayInfo, RelaySettings, RelayStatus, RelayZones, RockingEvent, RockingProfile, TestRecord, VideoStats } from "./types";
+import type { AlignmentConfig, AppConfig, CameraConfig, DeviceKind, GuideAxis, GuideConfig, ModuleView, Notify, ProbeResult, RangeOverlay, RangeSightConfig, RangeSightStyle, RangefinderConfig, RangefinderInfo, RangefinderSelfTest, RangefinderStatus, RangefinderTargetMode, RecordingConfig, RecordingEvent, RelayChannelFlags, RelayInfo, RelaySettings, RelayStatus, RelayZones, RockingEvent, RockingProfile, TestRecord, VideoStats } from "./types";
 
 export type SystemTab = "cameras" | "platform" | "rangefinder" | "relay" | "devices" | "alignment" | "tests" | "record";
 type SetConfig = Dispatch<SetStateAction<AppConfig>>;
@@ -321,23 +324,21 @@ function PlatformPanel({ config, setConfig, jog, rocking, notify }: {
         <div className="panel-head">
           <strong>{moduleName(config, "platform")}</strong>
           <code>{ip}:{port}</code>
+          <button type="button" className="jog-home" onClick={jog.home} title="Домой: обе оси едут в позицию ⌂ PAN / ⌂ TILT со скоростями ручного движения · ■ или Esc прерывают">
+            <House /> Домой
+          </button>
         </div>
         <div className="jog-row">
-          <div className="jog-grid" aria-label="Ручное движение: удерживайте кнопку">
-            <i /><button type="button" {...jog.bind("up")} aria-label="Вверх">▲</button><i />
-            <button type="button" {...jog.bind("left")} aria-label="Влево">◀</button>
-            <button type="button" className="stop" onClick={jog.stopNow} aria-label="Стоп">■</button>
-            <button type="button" {...jog.bind("right")} aria-label="Вправо">▶</button>
-            <i /><button type="button" {...jog.bind("down")} aria-label="Вниз">▼</button><i />
-          </div>
+          <DpadRing jog={jog} label={moduleName(config, "platform")} size="panel" />
           <div className="jog-speeds">
             <NumberField label="PAN" unit="°/с" value={config.jog.panSpeed} min={0.1} max={panSpeed} onChange={(value) => patchJog({ panSpeed: value })} />
+            <NumberField label="⌂ PAN" unit="°" title="Позиция «домой» по PAN" value={config.jog.homePan} min={-pan} max={pan} onChange={(homePan) => homePan >= -pan && homePan <= pan && patchJog({ homePan })} />
             <NumberField label="TILT" unit="°/с" value={config.jog.tiltSpeed} min={0.1} max={tiltSpeed} onChange={(value) => patchJog({ tiltSpeed: value })} />
+            <NumberField label="⌂ TILT" unit="°" title="Позиция «домой» по TILT" value={config.jog.homeTilt} min={tiltMin} max={tiltMax} onChange={(homeTilt) => homeTilt >= tiltMin && homeTilt <= tiltMax && patchJog({ homeTilt })} />
             <Toggle value={config.jog.invertPan} onChange={(invertPan) => patchJog({ invertPan })} label="Инверт PAN" title="Поменять местами ◀ и ▶" />
             <Toggle value={config.jog.invertTilt} onChange={(invertTilt) => patchJog({ invertTilt })} label="Инверт TILT" title="Поменять местами ▲ и ▼" />
           </div>
         </div>
-        <p className="hint">Движение только пока кнопка удерживается · Esc — стоп</p>
       </div>
       <div className="rocking-block">
         <div className="panel-head">
@@ -626,16 +627,24 @@ const STATE_TEXT: Record<AlignmentView["state"], string> = {
  * Alignment of the axes by the pictures: the thermal picture is searched in the optical one by its edges. The
  * numbers here are what the search finds right now; the settings are what decides «aligned».
  */
-function AlignmentPanel({ config, setConfig, alignment }: { config: AppConfig; setConfig: SetConfig; alignment: AlignmentView }) {
+function AlignmentPanel({ config, setConfig, alignment, video }: { config: AppConfig; setConfig: SetConfig; alignment: AlignmentView; video: Record<CameraConfig["id"], VideoStats> }) {
   const settings = config.alignment;
   const patch = (update: Partial<AlignmentConfig>) => setConfig((current) => ({ ...current, alignment: { ...current.alignment, ...update } }));
+  const patchGuides = (update: Partial<GuideConfig>) => setConfig((current) => ({ ...current, guides: { ...current.guides, ...update } }));
+  const addLine = (axis: GuideAxis) =>
+    setConfig((current) => {
+      const lines = addGuide(current.guides.lines, axis);
+      return lines ? { ...current, guides: { ...current.guides, enabled: true, lines } } : current;
+    });
+  const frameOf = (id: CameraConfig["id"]) => (video[id].width && video[id].height ? { width: video[id].width!, height: video[id].height! } : null);
   const optical = moduleName(config, "camera1");
   const thermal = moduleName(config, "camera2");
   const score = alignment.score;
+  const help = `Картинки ${optical} и ${thermal} накладываются по границам предметов (углы зданий, рамы, мишень): яркость и цвет не сравниваются, поэтому подходят и «чёрный», и «белый горячий». Нужны чёткие границы, которые видят обе камеры, и приблизительно сходные поля зрения (зум ${optical}). Как только точка прицела ${thermal} в картинке ${optical} ляжет к её прицелу ближе допуска и задержится, статус станет белым «СВЕДЕНО» и прозвучит сигнал.`;
   return (
     <div className="alignment-panel">
       <div className="alignment-state">
-        <div className="panel-head">
+        <div className="panel-head" title={help}>
           <strong>Сведение осей</strong>
           <Toggle value={settings.enabled} onChange={(enabled) => patch({ enabled })} label="Вкл" title="Режим сведения осей (кнопка «Сведение» вверху)" />
         </div>
@@ -656,8 +665,17 @@ function AlignmentPanel({ config, setConfig, alignment }: { config: AppConfig; s
         <NumberField label="до" className="compact" value={settings.scaleMax} min={ALIGNMENT_LIMITS.scale[0]} max={ALIGNMENT_LIMITS.scale[1]} title="Верхняя граница поиска масштаба: чем уже диапазон, тем быстрее и надёжнее" onChange={(scaleMax) => patch({ scaleMax })} />
         <div className="setting-line"><span>Сигнал при сведении</span><Toggle value={settings.sound} onChange={(sound) => patch({ sound })} title="Короткий звуковой сигнал, когда оси сведены" /></div>
       </div>
+      <GuideEditor guides={config.guides} labels={{ camera1: optical, camera2: thermal }} onChange={patchGuides} onAdd={addLine} />
+      <CropEditor
+        crop={config.cameras[0].crop}
+        frame={frameOf("camera1")}
+        reference={frameOf("camera2")}
+        label={optical}
+        referenceLabel={thermal}
+        onChange={(crop) => setConfig((current) => ({ ...current, cameras: [{ ...current.cameras[0], crop }, current.cameras[1]] }))}
+      />
       <p className="hint alignment-help">
-        Картинки {optical} и {thermal} накладываются по границам предметов (углы зданий, рамы, мишень): яркость и цвет не сравниваются, поэтому подходят и «чёрный», и «белый горячий». Нужны чёткие границы, которые видят обе камеры, и приблизительно сходные поля зрения (зум {optical}). Как только точка прицела {thermal} в картинке {optical} ляжет к её прицелу ближе допуска и задержится, статус станет белым «СВЕДЕНО» и прозвучит сигнал.
+        {help} Линии стоят в одних и тех же местах обоих кадров: когда {optical} обрезана до пропорций {thermal} и её зум даёт то же поле зрения, края предметов ложатся на одни и те же линии в обоих окнах.
       </p>
     </div>
   );
@@ -1141,7 +1159,7 @@ function RecordPanel({ config, setConfig, control }: { config: AppConfig; setCon
         {separate && <p className="hint">{moduleName(config, "camera2")}: {recordingLine(control, "camera2", recording.camera2)}</p>}
         {splitWanted && <p className="hint">Сплит: {splitLine(control, bothPlaying)}</p>}
         <p className="hint">Таймер: {control.active && control.endsAt !== null ? <>остановится в {new Date(control.endsAt).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })} · осталось <Countdown endsAt={control.endsAt} /></> : recording.stopAfterMinutes > 0 ? `запись остановится через ${recording.stopAfterMinutes} мин` : "выключен (0) · остановка вручную"}</p>
-        {splitWanted && <div className="setting-line"><span>Прицелы в сплит-записи</span><Toggle value={recording.splitReticles} onChange={(splitReticles) => patch({ splitReticles })} /></div>}
+        {splitWanted && <div className="setting-line"><span>Прицелы и линии в сплит-записи</span><Toggle value={recording.splitReticles} onChange={(splitReticles) => patch({ splitReticles })} /></div>}
         {splitWanted && <div className="setting-line"><span>Точки и температуры тепловизора в сплит-записи</span><Toggle value={recording.splitThermal} onChange={(splitThermal) => patch({ splitThermal })} /></div>}
       </div>
       <button
@@ -1158,7 +1176,7 @@ function RecordPanel({ config, setConfig, control }: { config: AppConfig; setCon
   );
 }
 
-export function SystemDrawer({ tab, setTab, config, setConfig, modules, probes, probing, onProbe, onProbeResults, testLog, onTestRecords, onReport, jog, rocking, recording, rangefinder, alignment, onRange, onRangeContinuous, notify, onClose }: {
+export function SystemDrawer({ tab, setTab, config, setConfig, modules, probes, probing, onProbe, onProbeResults, testLog, onTestRecords, onReport, jog, rocking, recording, rangefinder, alignment, video, onRange, onRangeContinuous, notify, onClose }: {
   tab: SystemTab;
   setTab: (tab: SystemTab) => void;
   config: AppConfig;
@@ -1176,6 +1194,8 @@ export function SystemDrawer({ tab, setTab, config, setConfig, modules, probes, 
   recording: RecordingControl;
   rangefinder: RangefinderStatus;
   alignment: AlignmentView;
+  /** Live state of both streams (frame sizes for the crop). */
+  video: Record<CameraConfig["id"], VideoStats>;
   onRange: () => void;
   onRangeContinuous: (on: boolean) => void;
   notify: Notify;
@@ -1204,7 +1224,7 @@ export function SystemDrawer({ tab, setTab, config, setConfig, modules, probes, 
           <RangefinderPanel config={config} setConfig={setConfig} status={rangefinder} onRange={onRange} onContinuous={onRangeContinuous} onRecords={onTestRecords} notify={notify} />
         )}
         {tab === "relay" && <RelayPanel config={config} setConfig={setConfig} notify={notify} />}
-        {tab === "alignment" && <AlignmentPanel config={config} setConfig={setConfig} alignment={alignment} />}
+        {tab === "alignment" && <AlignmentPanel config={config} setConfig={setConfig} alignment={alignment} video={video} />}
         {tab === "tests" && (
           <TestsPanel config={config} setConfig={setConfig} modules={modules} testLog={testLog} onRecords={onTestRecords} onProbeResults={onProbeResults} onReport={onReport} notify={notify} />
         )}

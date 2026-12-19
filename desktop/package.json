@@ -13,7 +13,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "dev:native": "tauri dev",
-    "test:vision": "node --experimental-strip-types scripts/registration-check.mjs && node --experimental-strip-types scripts/alignment-check.mjs",
+    "test:vision": "node --experimental-strip-types scripts/registration-check.mjs && node --experimental-strip-types scripts/alignment-check.mjs && node --experimental-strip-types scripts/frame-check.mjs && node --experimental-strip-types scripts/jog-check.mjs && node --experimental-strip-types scripts/radial-check.mjs && node --experimental-strip-types scripts/overlay-check.mjs",
     "check": "npm run build && npm run test:vision && cargo check --manifest-path src-tauri/Cargo.toml",
     "doctor": "node scripts/doctor.mjs"
   },

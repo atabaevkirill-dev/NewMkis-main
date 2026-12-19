@@ -4,7 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { createDefaultConfig, migrateConfig, moduleName } from "./config";
 import type { AppConfig, CameraConfig, FoundCamera, MeasureParams, ProbeResult, ProbeTarget, RangeTarget, RangefinderEvent, RangefinderInfo, RangefinderSelfTest, RangefinderTargetMode, RecordingEvent, RelayInfo, RelaySettings, RelayStatus, RelayWriteResult, RockingEvent, RockingProfile, StreamEvent } from "./types";
 
-export type JogDirection = "left" | "right" | "up" | "down";
+export type JogDirection = "left" | "right" | "up" | "down" | "upLeft" | "upRight" | "downLeft" | "downRight";
 
 export const inTauri = () => "__TAURI_INTERNALS__" in window;
 const BROWSER_MODE = "браузерный режим: оборудование не опрашивается";
@@ -72,9 +72,16 @@ export async function chooseRecordingDirectory(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
-export async function platformJog(ip: string, port: number, direction: JogDirection, speed: number): Promise<string> {
+/** Starts a held move; a diagonal drives both axes, each at its own speed. */
+export async function platformJog(ip: string, port: number, direction: JogDirection, panSpeed: number, tiltSpeed: number): Promise<string> {
   if (!inTauri()) return `ДЕМО · ${BROWSER_MODE}`;
-  return invoke<string>("platform_jog", { ip, port, direction, speed, seq: nextSeq() });
+  return invoke<string>("platform_jog", { ip, port, direction, panSpeed, tiltSpeed, seq: nextSeq() });
+}
+
+/** Drives both axes to a position (signed degrees) and leaves them there; any stop cancels the move. */
+export async function platformHome(ip: string, port: number, pan: number, tilt: number, panSpeed: number, tiltSpeed: number): Promise<string> {
+  if (!inTauri()) throw new Error(BROWSER_MODE);
+  return invoke<string>("platform_home", { ip, port, pan, tilt, panSpeed, tiltSpeed, seq: nextSeq() });
 }
 
 /** Confirms that the jog button is still held; without it the native watchdog stops the axes. */

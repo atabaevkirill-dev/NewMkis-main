@@ -441,7 +441,8 @@ impl Platform {
         }
     }
 
-    fn jog(&self, address: SocketAddr, seq: u64, command: &str) -> Result<String, String> {
+    /// Starts a held move: one command per axis (a diagonal drives both), sent together under the link lock.
+    fn jog(&self, address: SocketAddr, seq: u64, commands: &[String]) -> Result<String, String> {
         if !self.watchdog.load(Ordering::SeqCst) {
             return Err("Сторожевой таймер не запущен — ручное движение запрещено".into());
         }
@@ -451,14 +452,54 @@ impl Platform {
             }
             // Manual control always overrides a running profile.
             self.rocking.fetch_add(1, Ordering::SeqCst);
-            let reply = link.exchange(address, command)?;
-            if !self.is_superseded(seq) {
-                *lock(&self.jog_lease) = Some(JogLease {
-                    address,
-                    deadline: Instant::now() + JOG_LEASE,
-                });
+            let mut replies = Vec::with_capacity(commands.len());
+            for command in commands {
+                match link.exchange(address, command) {
+                    Ok(reply) => {
+                        // Leased once the first axis moves: the watchdog then covers every axis.
+                        if replies.is_empty() && !self.is_superseded(seq) {
+                            *lock(&self.jog_lease) = Some(JogLease {
+                                address,
+                                deadline: Instant::now() + JOG_LEASE,
+                            });
+                        }
+                        replies.push(describe(command, reply));
+                    }
+                    Err(error) if replies.is_empty() => return Err(error),
+                    Err(error) => {
+                        // A diagonal half started: stop the axis already moving instead of waiting for the watchdog.
+                        *lock(&self.jog_lease) = None;
+                        let _ = link.exchange(address, "$u#");
+                        let _ = link.exchange(address, "$U#");
+                        return Err(format!("{error}; оси остановлены"));
+                    }
+                }
             }
-            Ok(describe(command, reply))
+            Ok(replies.join(" · "))
+        })
+    }
+
+    /// Drives both axes to a position (fire and forget, like a profile target): any stop cancels it.
+    fn go_to(
+        &self,
+        address: SocketAddr,
+        seq: u64,
+        commands: [String; 2],
+    ) -> Result<String, String> {
+        self.with_link(|link| {
+            if self.is_superseded(seq) {
+                return Err("Отменено командой стоп".to_string());
+            }
+            // Cancels a running profile and a held jog: the move to the position owns the axes now.
+            self.rocking.fetch_add(1, Ordering::SeqCst);
+            *lock(&self.jog_lease) = None;
+            let pan = link.exchange(address, &commands[0])?;
+            let tilt = link.exchange(address, &commands[1])?;
+            Ok(format!(
+                "{} · {}",
+                describe(&commands[0], pan),
+                describe(&commands[1], tilt)
+            ))
         })
     }
 
@@ -512,16 +553,50 @@ fn validate_speed(axis: &str, speed: f64, max: f64) -> Result<(), String> {
     }
 }
 
-fn jog_command(direction: &str, speed: f64) -> Result<String, String> {
-    let (axis, sign, max) = match direction {
-        "left" => ('w', -1.0, PAN_MAX_SPEED),
-        "right" => ('w', 1.0, PAN_MAX_SPEED),
-        "up" => ('W', 1.0, TILT_MAX_SPEED),
-        "down" => ('W', -1.0, TILT_MAX_SPEED),
+/// Speed commands of a held move: PAN first, then TILT; a diagonal moves both axes at their own speeds.
+fn jog_commands(direction: &str, pan_speed: f64, tilt_speed: f64) -> Result<Vec<String>, String> {
+    let (pan, tilt): (f64, f64) = match direction {
+        "left" => (-1.0, 0.0),
+        "right" => (1.0, 0.0),
+        "up" => (0.0, 1.0),
+        "down" => (0.0, -1.0),
+        "upLeft" => (-1.0, 1.0),
+        "upRight" => (1.0, 1.0),
+        "downLeft" => (-1.0, -1.0),
+        "downRight" => (1.0, -1.0),
         _ => return Err("Неизвестное направление".into()),
     };
-    validate_speed(if axis == 'w' { "PAN" } else { "TILT" }, speed, max)?;
-    Ok(format!("${axis},{:.2}#", sign * speed))
+    let mut commands = Vec::with_capacity(2);
+    if pan != 0.0 {
+        validate_speed("PAN", pan_speed, PAN_MAX_SPEED)?;
+        commands.push(format!("$w,{:.2}#", pan * pan_speed));
+    }
+    if tilt != 0.0 {
+        validate_speed("TILT", tilt_speed, TILT_MAX_SPEED)?;
+        commands.push(format!("$W,{:.2}#", tilt * tilt_speed));
+    }
+    Ok(commands)
+}
+
+/// Position commands of both axes for a signed position within the profile limits.
+fn position_commands(
+    pan: f64,
+    tilt: f64,
+    pan_speed: f64,
+    tilt_speed: f64,
+) -> Result<[String; 2], String> {
+    if !(pan.is_finite() && (-PAN_LIMIT..=PAN_LIMIT).contains(&pan)) {
+        return Err(format!("PAN: позиция в пределах ±{PAN_LIMIT}°"));
+    }
+    if !(tilt.is_finite() && (TILT_MIN..=TILT_MAX).contains(&tilt)) {
+        return Err(format!("TILT: позиция в пределах {TILT_MIN}…{TILT_MAX}°"));
+    }
+    validate_speed("PAN", pan_speed, PAN_MAX_SPEED)?;
+    validate_speed("TILT", tilt_speed, TILT_MAX_SPEED)?;
+    Ok([
+        position_command('x', pan, pan_speed),
+        position_command('X', tilt, tilt_speed),
+    ])
 }
 
 /// The service protocol addresses absolute positions as 0.00..359.99°; profiles use signed angles.
@@ -701,13 +776,33 @@ async fn platform_jog(
     ip: String,
     port: u16,
     direction: String,
-    speed: f64,
+    pan_speed: f64,
+    tilt_speed: f64,
     seq: u64,
 ) -> Result<String, String> {
     let address = validate_target(&ip, port)?;
-    let command = jog_command(&direction, speed)?;
+    let commands = jog_commands(&direction, pan_speed, tilt_speed)?;
     let platform = Arc::clone(platform.inner());
-    run_blocking(move || platform.jog(address, seq, &command)).await
+    run_blocking(move || platform.jog(address, seq, &commands)).await
+}
+
+/// «Домой»: both axes to the home position at the given speeds; stopped by any stop like a profile.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn platform_home(
+    platform: State<'_, Arc<Platform>>,
+    ip: String,
+    port: u16,
+    pan: f64,
+    tilt: f64,
+    pan_speed: f64,
+    tilt_speed: f64,
+    seq: u64,
+) -> Result<String, String> {
+    let address = validate_target(&ip, port)?;
+    let commands = position_commands(pan, tilt, pan_speed, tilt_speed)?;
+    let platform = Arc::clone(platform.inner());
+    run_blocking(move || platform.go_to(address, seq, commands)).await
 }
 
 #[tauri::command]
@@ -937,6 +1032,7 @@ pub fn run() {
             set_secret,
             probe_devices,
             platform_jog,
+            platform_home,
             platform_jog_keepalive,
             platform_stop,
             platform_self_test,
@@ -1061,12 +1157,85 @@ mod tests {
 
     #[test]
     fn jog_commands_are_signed_and_bounded() {
-        assert_eq!(jog_command("left", 12.5).unwrap(), "$w,-12.50#");
-        assert_eq!(jog_command("up", 5.0).unwrap(), "$W,5.00#");
-        assert!(jog_command("right", 50.5).is_err());
-        assert!(jog_command("down", 19.5).is_err());
-        assert!(jog_command("left", f64::NAN).is_err());
-        assert!(jog_command("north", 1.0).is_err());
+        assert_eq!(jog_commands("left", 12.5, 99.0).unwrap(), ["$w,-12.50#"]);
+        assert_eq!(jog_commands("up", 99.0, 5.0).unwrap(), ["$W,5.00#"]);
+        assert!(jog_commands("right", 50.5, 1.0).is_err());
+        assert!(jog_commands("down", 1.0, 19.5).is_err());
+        assert!(jog_commands("left", f64::NAN, 1.0).is_err());
+        assert!(jog_commands("north", 1.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn diagonal_jog_drives_both_axes() {
+        assert_eq!(
+            jog_commands("upLeft", 10.0, 5.0).unwrap(),
+            ["$w,-10.00#", "$W,5.00#"]
+        );
+        assert_eq!(
+            jog_commands("upRight", 10.0, 5.0).unwrap(),
+            ["$w,10.00#", "$W,5.00#"]
+        );
+        assert_eq!(
+            jog_commands("downLeft", 10.0, 5.0).unwrap(),
+            ["$w,-10.00#", "$W,-5.00#"]
+        );
+        assert_eq!(
+            jog_commands("downRight", 10.0, 5.0).unwrap(),
+            ["$w,10.00#", "$W,-5.00#"]
+        );
+        // Each axis keeps its own limit.
+        assert!(jog_commands("upLeft", 10.0, 19.5).is_err());
+        assert!(jog_commands("downRight", 50.5, 5.0).is_err());
+    }
+
+    #[test]
+    fn home_position_is_validated_and_signed() {
+        assert_eq!(
+            position_commands(0.0, 0.0, 10.0, 5.0).unwrap(),
+            ["$x,0.00,10.00#".to_string(), "$X,0.00,5.00#".to_string()]
+        );
+        assert_eq!(
+            position_commands(-90.0, -10.0, 50.0, 19.0).unwrap(),
+            [
+                "$x,270.00,50.00#".to_string(),
+                "$X,350.00,19.00#".to_string()
+            ]
+        );
+        assert!(position_commands(181.0, 0.0, 10.0, 5.0).is_err());
+        assert!(position_commands(0.0, -46.0, 10.0, 5.0).is_err());
+        assert!(position_commands(0.0, 91.0, 10.0, 5.0).is_err());
+        assert!(position_commands(f64::NAN, 0.0, 10.0, 5.0).is_err());
+        assert!(position_commands(0.0, 0.0, 0.0, 5.0).is_err());
+    }
+
+    #[test]
+    fn diagonal_jog_is_stopped_by_the_watchdog_on_both_axes() {
+        let (address, commands, _) = mock_device(None);
+        let platform = Arc::new(Platform::default());
+        spawn_jog_watchdog(Arc::clone(&platform));
+        let diagonal = jog_commands("downRight", 10.0, 5.0).unwrap();
+        platform.jog(address, 1, &diagonal).unwrap();
+        assert_eq!(next(&commands), "$w,10.00#");
+        assert_eq!(next(&commands), "$W,-5.00#");
+        // Not confirmed: both axes are stopped once the lease expires.
+        assert_eq!(next(&commands), "$u#");
+        assert_eq!(next(&commands), "$U#");
+    }
+
+    #[test]
+    fn going_home_cancels_a_profile_and_a_stop_cancels_going_home() {
+        let (address, commands, _) = mock_device(None);
+        let platform = Platform::default();
+        let profile_generation = platform.rocking.fetch_add(1, Ordering::SeqCst) + 1;
+        let home = position_commands(0.0, 0.0, 10.0, 5.0).unwrap();
+        platform.go_to(address, 2, home.clone()).unwrap();
+        assert_eq!(next(&commands), "$x,0.00,10.00#");
+        assert_eq!(next(&commands), "$X,0.00,5.00#");
+        assert_ne!(platform.rocking.load(Ordering::SeqCst), profile_generation);
+        // A «home» issued before a stop is not sent.
+        platform.cancel_motion(5);
+        assert!(platform.go_to(address, 4, home).is_err());
+        assert!(commands.recv_timeout(Duration::from_millis(300)).is_err());
     }
 
     #[test]
@@ -1176,7 +1345,7 @@ mod tests {
         platform.cancel_motion(10);
         let unreachable = SocketAddr::from(([127, 0, 0, 1], 9));
         assert!(platform
-            .jog(unreachable, 9, "$w,5.00#")
+            .jog(unreachable, 9, &["$w,5.00#".to_string()])
             .unwrap()
             .starts_with("пропущено"));
     }
@@ -1185,7 +1354,9 @@ mod tests {
     fn jog_is_refused_without_watchdog() {
         let platform = Platform::default();
         let unreachable = SocketAddr::from(([127, 0, 0, 1], 9));
-        assert!(platform.jog(unreachable, 1, "$w,5.00#").is_err());
+        assert!(platform
+            .jog(unreachable, 1, &["$w,5.00#".to_string()])
+            .is_err());
     }
 
     #[test]
@@ -1193,7 +1364,7 @@ mod tests {
         let (address, commands, _) = mock_device(None);
         let platform = Arc::new(Platform::default());
         spawn_jog_watchdog(Arc::clone(&platform));
-        platform.jog(address, 1, "$w,5.00#").unwrap();
+        platform.jog(address, 1, &["$w,5.00#".to_string()]).unwrap();
         assert_eq!(next(&commands), "$w,5.00#");
 
         // Confirmed for longer than one lease: no stop yet.

@@ -1,22 +1,29 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
-import { AlignCenter, ArrowLeftRight, CircleDot, Columns2, Crosshair, GripVertical, PanelTopOpen, Pencil, Save, SlidersHorizontal, Square, Target, X } from "lucide-react";
+import type { CSSProperties, MutableRefObject, PointerEvent as ReactPointerEvent } from "react";
+import { AlignCenter, ArrowLeftRight, CircleDot, Columns2, Crosshair, Grid3x3, GripVertical, House, PanelTopOpen, Pencil, Save, SlidersHorizontal, Square, Stethoscope, Target, X } from "lucide-react";
 import { version } from "../package.json";
-import { discoverCameras, inTauri, loadConfig, onRangefinder, onRecordingState, onRockingState, persistConfig, printPage, probeModules, rangefinderContinuous, rangefinderMeasure, rangefinderTargetMode, startRecording, stopRecording } from "./api";
+import { discoverCameras, inTauri, loadConfig, runPlatformSelfTest, startRockingProfile, stopRockingProfile, onRangefinder, onRecordingState, onRockingState, persistConfig, printPage, probeModules, rangefinderContinuous, rangefinderMeasure, rangefinderTargetMode, startRecording, stopRecording } from "./api";
 import { INITIAL_RANGEFINDER, SETTLE_MS, addFaults, addTarget, describeCode, formatMetres, mainTarget, rangeAnchor, rangeDisplay, rangeLabel, type RangeDisplay } from "./rangefinder";
 import { RangeReadout } from "./RangeReadout";
 import { RangeSight } from "./RangeSight";
 import { lensStep, onLensSettled } from "./lens";
 import type { BosEvent } from "./bos";
 import { CameraDrawer } from "./CameraDrawer";
-import { MAX_TITLE_LENGTH, OFF_STATS, createDefaultConfig, listModules, moduleName } from "./config";
+import { MAX_TITLE_LENGTH, OFF_STATS, createDefaultConfig, listModules, moduleName, profileError } from "./config";
 import { PrintReport } from "./PrintReport";
 import { ReticleLayer } from "./Reticle";
-import { buildReport, reportFileStamp, testKey } from "./report";
+import { addGuide, cropClip, cropOf, frameLayout, guidesOn, isCropped, MAX_GUIDES } from "./frame";
+import { RadialMenu, useRadialMenu, type RingNode } from "./RadialMenu";
+import { DpadRing } from "./DpadRing";
+import { buildRing } from "./ringTree";
+import { PictureOverlay } from "./PictureOverlay";
+import { GuideLayer, usePaneSize } from "./GuideLayer";
+import { buildReport, reportFileStamp, selfTestRecord, testKey } from "./report";
 import { SystemDrawer, type SystemTab } from "./SystemDrawer";
 import { useJog, type JogControl } from "./useJog";
-import type { AppConfig, CameraConfig, FoundCamera, ModuleView, Notify, ProbeResult, RangeSightConfig, RangefinderStatus, RecordingEvent, ReticleConfig, RockingEvent, TestRecord, ThermalReadings, ThermalSpot, VideoStats, VideoView } from "./types";
+import type { AxisError } from "./alignment";
+import type { AppConfig, CameraConfig, FoundCamera, GuideAxis, GuideConfig, GuideLine, ModuleView, ThermalOverlayConfig, Notify, ProbeResult, RangeSightConfig, RangefinderStatus, RecordingEvent, ReticleConfig, RockingEvent, TestRecord, ThermalReadings, ThermalSpot, VideoStats, VideoView } from "./types";
 import { VideoSurface } from "./VideoSurface";
 import { PaletteFilters, ThermalLayer } from "./ThermalLayer";
 import { paletteFilter } from "./thermal";
@@ -57,8 +64,32 @@ function noSignalReason(video: VideoStats): string {
   }
 }
 
-const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, restartKey, video, onVideoStats, onCanvas, onThermalSpots, onThermal, hidden, alone, onView, range, sight, bosCapture }: {
+const NO_RING: (RingNode | null)[] = [];
+
+const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, restartKey, video, onVideoStats, onCanvas, onThermalSpots, onThermal, hidden, alone, onView, range, sight, bosCapture, guides, onGuides, platformLabel, platformTesting, onPlatformTest, ring, onRing, overlay }: {
   camera: CameraConfig;
+  /** The other camera's picture laid over this pane (the thermal one over CAM 01, or the reverse), or null. */
+  overlay: {
+    config: ThermalOverlayConfig;
+    label: string;
+    canvases: MutableRefObject<Record<CameraConfig["id"], HTMLCanvasElement | null>>;
+    source: CameraConfig;
+    sourceSize: { width: number; height: number };
+    alignment: { scale: number | null; error: AxisError | null };
+    onWipe: (fraction: number) => void;
+  } | null;
+  /** The settings of the right-button ring, built only while this pane's ring is in use, else null. */
+  ring: (RingNode | null)[] | null;
+  /** The ring of this pane starts (a right press) or is gone. */
+  onRing: (id: CameraConfig["id"], active: boolean) => void;
+  /** Name of the pan/tilt platform, for the D-pad titles. */
+  platformLabel: string;
+  /** The platform's self-test is running. */
+  platformTesting: boolean;
+  onPlatformTest: () => void;
+  /** Guide lines drawn over this pane's picture, or null. */
+  guides: GuideConfig | null;
+  onGuides: (lines: GuideLine[]) => void;
   /** Changing it captures a new BOS reference (thermal pane in schlieren mode). */
   bosCapture: number;
   /** Distance shown on the crosshair, or null. */
@@ -93,6 +124,27 @@ const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, resta
   }, []);
   // CAM 02 is the thermal camera: palettes and temperatures belong to it.
   const thermal = camera.id === "camera2";
+  // Where the picture is in the pane: needed only to crop it (CAM 01) or to lay guide lines over it.
+  const crop = cropOf(camera);
+  const cropped = isCropped(crop);
+  const paneSize = usePaneSize(paneRef, !hidden && (cropped || guides !== null || overlay !== null));
+  const layout = useMemo(
+    () => (paneSize && video.width && video.height ? frameLayout(paneSize, { width: video.width, height: video.height }, crop) : null),
+    [paneSize, video.width, video.height, crop],
+  );
+  const cropPlacement = useMemo(() => (cropped && layout ? { canvas: layout.canvas, clip: cropClip(crop) } : null), [cropped, layout, crop]);
+  // The right-button ring: settings at the cursor, picked by a click or by the direction of a drag.
+  const sayRing = useCallback((text: string) => indicate(text.toUpperCase(), 1600), [indicate]);
+  const ringActive = useCallback((active: boolean) => onRing(camera.id, active), [onRing, camera.id]);
+  const radial = useRadialMenu(paneRef, ring ?? NO_RING, sayRing, ringActive);
+  // The ring of the other pane took over: this one closes.
+  const ringShown = ring !== null;
+  const closeRing = radial.close;
+  useEffect(() => {
+    if (!ringShown) closeRing();
+  }, [ringShown, closeRing]);
+  const radialWheel = radial.wheel;
+
   const onBos = useCallback((event: BosEvent) => {
     if (event.kind === "capturing") indicate("BOS · СНИМАЮ ФОН…", 4000);
     else if (event.kind === "ready") indicate("BOS · ФОН СНЯТ", 1500);
@@ -107,7 +159,8 @@ const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, resta
     let smallDeltas = 0;
     const show = (message: string) => indicate(message);
     const onWheel = (event: WheelEvent) => {
-      if ((event.target as HTMLElement).closest(".video-dpad")) return;
+      // The D-pad and the ring (its items and knob turn values) keep their own wheel.
+      if ((event.target as HTMLElement).closest(".video-dpad, .radial")) return;
       event.preventDefault();
       if (event.deltaY === 0) return;
       // A notch is one event of ≥ NOTCH_DELTA px (or in lines/pages): exactly one step.
@@ -120,6 +173,7 @@ const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, resta
       }
       const direction = event.deltaY < 0 ? 1 : -1;
       const mode = rightMouseDown.current ? "focus" : "zoom";
+      radialWheel();
       show(mode === "zoom" ? `ZOOM ${direction > 0 ? "+" : "−"}` : `FOCUS ${direction > 0 ? "FAR" : "NEAR"}`);
       lensStep(cameraRef.current, mode, direction, (error) => show(`ONVIF · ${String(error)}`));
     };
@@ -128,16 +182,28 @@ const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, resta
       pane.removeEventListener("wheel", onWheel);
       if (indicatorTimer.current !== null) window.clearTimeout(indicatorTimer.current);
     };
-  }, [indicate]);
+  }, [indicate, radialWheel]);
 
   return (
     <div
       ref={paneRef}
-      className={`video-pane ${hidden ? "hidden" : ""}`}
+      className={`video-pane ${hidden ? "hidden" : ""} ${radial.menu ? "ring-open" : ""}`}
       onContextMenu={(event) => event.preventDefault()}
-      onPointerDown={(event) => { if (event.button === 2) rightMouseDown.current = true; }}
-      onPointerUp={(event) => { if (event.button === 2) rightMouseDown.current = false; }}
-      onPointerCancel={() => { rightMouseDown.current = false; }}
+      onPointerDown={(event) => {
+        if (event.button !== 2) return;
+        rightMouseDown.current = true;
+        radial.down(event);
+      }}
+      onPointerMove={radial.move}
+      onPointerUp={(event) => {
+        if (event.button !== 2) return;
+        rightMouseDown.current = false;
+        radial.up(event);
+      }}
+      onPointerCancel={() => {
+        rightMouseDown.current = false;
+        radial.close();
+      }}
       onPointerLeave={() => { rightMouseDown.current = false; }}
     >
       <VideoSurface
@@ -150,7 +216,25 @@ const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, resta
         bos={thermal && camera.thermal.bos.enabled ? camera.thermal.bos : null}
         bosCapture={bosCapture}
         onBos={onBos}
+        crop={cropPlacement}
       />
+      {video.live && overlay && layout && paneSize && video.width && video.height && (
+        <PictureOverlay
+          label={overlay.label}
+          canvases={overlay.canvases}
+          source={overlay.source}
+          sourceSize={overlay.sourceSize}
+          frame={layout.canvas}
+          k={layout.scale}
+          baseSize={{ width: video.width, height: video.height }}
+          baseReticles={camera.reticles}
+          overlay={overlay.config}
+          alignment={overlay.alignment}
+          paneWidth={paneSize.width}
+          onWipe={overlay.onWipe}
+        />
+      )}
+      {video.live && guides && layout && <GuideLayer guides={guides} box={layout.view} onChange={onGuides} />}
       {video.live && !sight && <ReticleLayer reticles={camera.reticles} />}
       {video.live && !sight && range && <RangeReadout display={range} reticles={camera.reticles} />}
       {video.live && sight && <RangeSight sight={sight.sight} offset={sight.offset} display={sight.display} />}
@@ -168,14 +252,25 @@ const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, resta
       {camera.osd && (
         <div className="camera-osd"><strong>{label}</strong><span className="fps">{video.fps !== null ? Math.round(video.fps) : "—"} FPS</span><span>ONVIF —</span></div>
       )}
-      <div className="video-dpad" aria-label="Поворотка: удерживайте кнопку">
-        <i /><button type="button" {...jog.bind("up")} aria-label="Поворотка вверх">▲</button><i />
-        <button type="button" {...jog.bind("left")} aria-label="Поворотка влево">◀</button>
-        <button type="button" className="stop" onClick={jog.stopNow} aria-label="Поворотка стоп">■</button>
-        <button type="button" {...jog.bind("right")} aria-label="Поворотка вправо">▶</button>
-        <i /><button type="button" {...jog.bind("down")} aria-label="Поворотка вниз">▼</button><i />
+      <i className="dpad-curtain" />
+      <div className="video-dpad">
+        <DpadRing
+          jog={jog}
+          label={platformLabel}
+          extras={
+            <>
+              <button type="button" onClick={jog.home} aria-label={`${platformLabel}: домой`} title={`Домой: ${platformLabel} едет в исходную позицию (Система → Поворотка) · стоп или Esc прерывают`}>
+                <House />
+              </button>
+              <button type="button" onClick={onPlatformTest} disabled={platformTesting} aria-label={`${platformLabel}: самодиагностика`} title={`Самодиагностика ${platformLabel}: обе оси, флаги ошибок; результат идёт в протокол`}>
+                <Stethoscope className={platformTesting ? "busy" : ""} />
+              </button>
+            </>
+          }
+        />
       </div>
       {lensIndicator && <div className="lens-indicator">{lensIndicator}</div>}
+      {radial.menu && ring && <RadialMenu menu={radial.menu} root={ring} title={label} onPick={radial.pick} onBack={radial.back} onClose={radial.close} onMove={radial.moveTo} />}
       <button
         type="button"
         className="pane-view"
@@ -504,8 +599,9 @@ export default function App() {
               const sightConfig = latest.rangefinder.sight;
               const sight = shown && camera && sightConfig.enabled && !latest.alignment.enabled ? { sight: sightConfig, offset: sightConfig.offsets[id], display } : null;
               const range = display && camera && !sight ? { display, ...rangeAnchor(camera.reticles) } : null;
+              const guides = latest.recording.splitReticles && guidesOn(latest.guides, id) ? latest.guides : null;
               return canvas && camera
-                ? { canvas, filter, bos, thermal, range, sight, flipX: camera.flipX, flipY: camera.flipY, reticles: latest.recording.splitReticles && !sight ? camera.reticles : null }
+                ? { canvas, filter, bos, thermal, range, sight, guides, crop: cropOf(camera), flipX: camera.flipX, flipY: camera.flipY, reticles: latest.recording.splitReticles && !sight ? camera.reticles : null }
                 : null;
             };
             // Same order as on screen: after a swap CAM 02 is on the left.
@@ -707,6 +803,17 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [config, savedSnapshot, notify, writeConfig]);
 
+  /** Guide lines are shared by both panes. */
+  const setGuideLines = useCallback((lines: GuideLine[]) => {
+    setConfig((current) => ({ ...current, guides: { ...current.guides, lines } }));
+  }, []);
+  /** A new line of the axis where the picture has the most room; shows the lines if they were hidden. */
+  const addGuideLine = useCallback((axis: GuideAxis) => {
+    const lines = addGuide(configRef.current.guides.lines, axis);
+    if (!lines) return notify(`Линий уже ${MAX_GUIDES}: двойной щелчок по линии убирает её`, "error");
+    setConfig((current) => ({ ...current, guides: { ...current.guides, enabled: true, lines } }));
+  }, [notify]);
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.repeat) emergencyStop();
@@ -722,6 +829,26 @@ export default function App() {
         event.preventDefault();
         setBosCapture((count) => count + 1);
       }
+      // H / V: a new horizontal / vertical guide line; G: guide lines shown or hidden.
+      const plain = !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey && !typing;
+      if (plain && (event.code === "KeyH" || event.code === "KeyV")) {
+        event.preventDefault();
+        addGuideLine(event.code === "KeyH" ? "h" : "v");
+      }
+      // T: the picture overlay shown or hidden; Shift+T: laid the other way round (and shown).
+      if (plain && event.code === "KeyT") {
+        event.preventDefault();
+        setConfig((current) => ({
+          ...current,
+          overlay: event.shiftKey
+            ? { ...current.overlay, enabled: true, target: current.overlay.target === "camera1" ? "camera2" : "camera1" }
+            : { ...current.overlay, enabled: !current.overlay.enabled },
+        }));
+      }
+      if (plain && event.code === "KeyG") {
+        event.preventDefault();
+        setConfig((current) => ({ ...current, guides: { ...current.guides, enabled: !current.guides.enabled } }));
+      }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
         void saveAll();
@@ -729,7 +856,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [emergencyStop, rangeOnce, saveAll]);
+  }, [emergencyStop, rangeOnce, saveAll, addGuideLine]);
 
   const patchCamera = useCallback((id: CameraConfig["id"], patch: Partial<CameraConfig>) => {
     setConfig((current) => ({ ...current, cameras: current.cameras.map((camera) => (camera.id === id ? { ...camera, ...patch } : camera)) as [CameraConfig, CameraConfig] }));
@@ -841,10 +968,38 @@ export default function App() {
   const restartStream = useCallback((id: CameraConfig["id"]) => {
     setRestartKeys((current) => ({ ...current, [id]: current[id] + 1 }));
   }, []);
+  const videoRef = useRef(video);
+  videoRef.current = video;
+  const setOverlayWipe = useCallback((wipe: number) => setConfig((current) => ({ ...current, overlay: { ...current.overlay, wipe } })), []);
+  // The right-button ring: one pane at a time has it; its settings tree is built only for that pane.
+  const [ringCamera, setRingCamera] = useState<CameraConfig["id"] | null>(null);
+  const onRing = useCallback((id: CameraConfig["id"], active: boolean) => {
+    setRingCamera((current) => (active ? id : current === id ? null : current));
+  }, []);
 
   const recordTests = useCallback((records: TestRecord[]) => {
     setTestLog((current) => ({ ...current, ...Object.fromEntries(records.map((record) => [testKey(record.moduleId, record.kind), record])) }));
   }, []);
+
+  /** Self-test of the platform from the D-pad: recorded in the protocol like the one on the «Тесты» tab. */
+  const [platformTesting, setPlatformTesting] = useState(false);
+  const platformTest = useCallback(() => {
+    const { platformIp, platformPort } = configRef.current;
+    const label = moduleName(configRef.current, "platform");
+    setPlatformTesting(true);
+    notify(`${label} · самодиагностика…`);
+    runPlatformSelfTest(platformIp, platformPort)
+      .then((replies) => {
+        const record = selfTestRecord(replies);
+        recordTests([record]);
+        notify(`${label} · самодиагностика: ${record.detail}`, record.ok ? "info" : "error");
+      })
+      .catch((error) => {
+        recordTests([{ moduleId: "platform", kind: "selftest", ok: false, detail: `ошибка связи · ${String(error)}`, at: new Date().toISOString() }]);
+        notify(`${label} · самодиагностика: ${String(error)}`, "error");
+      })
+      .finally(() => setPlatformTesting(false));
+  }, [notify, recordTests]);
 
   const reportModel = useMemo(() => buildReport(config, modules, testLog, reportAt, version, !inTauri()), [config, modules, testLog, reportAt]);
 
@@ -952,12 +1107,92 @@ export default function App() {
   const sightOn = config.rangefinder.sight.enabled && !config.alignment.enabled;
   const sightFor = (camera: CameraConfig) =>
     sightOn && rangeShownOn(camera) ? { sight: config.rangefinder.sight, offset: config.rangefinder.sight.offsets[camera.id], display: rangeText } : null;
+  // The other camera's picture over the chosen pane, once that camera delivers frames.
+  const overlayFor = (camera: CameraConfig) => {
+    if (!config.overlay.enabled || camera.id !== config.overlay.target) return null;
+    const sourceId = camera.id === "camera1" ? "camera2" : "camera1";
+    const source = config.cameras.find((item) => item.id === sourceId);
+    const stats = video[sourceId];
+    return source && stats.live && stats.width && stats.height
+      ? {
+          config: config.overlay,
+          label: sourceId === "camera1" ? label1 : label2,
+          canvases,
+          source,
+          sourceSize: { width: stats.width, height: stats.height },
+          alignment: { scale: alignment.scale, error: alignment.error },
+          onWipe: setOverlayWipe,
+        }
+      : null;
+  };
+  const ringFor = (camera: CameraConfig) => {
+    const other = camera.id === "camera1" ? "camera2" : "camera1";
+    const size = (id: CameraConfig["id"]) => (video[id].live && video[id].width && video[id].height ? { width: video[id].width as number, height: video[id].height as number } : null);
+    const separate = config.recording.layout !== "split";
+    const splitWanted = config.recording.layout !== "separate";
+    const bothPlaying = video.camera1.state === "playing" && video.camera2.state === "playing";
+    const notReady = separate && !config.recording.camera1 && !config.recording.camera2 ? "Не выбрана ни одна камера" : splitWanted && !bothPlaying ? "Для сплита нужны обе камеры" : null;
+    return buildRing({
+      camera,
+      config,
+      setConfig,
+      names: { camera1: label1, camera2: label2, platform: platformLabel, rangefinder: moduleName(config, "rangefinder") },
+      patchCamera: (patch) => patchCamera(camera.id, patch),
+      setReticles: (reticles) => setReticles(camera.id, reticles),
+      linkReticles: (linked) => linkReticles(camera.id, linked),
+      lens: (mode, direction) => {
+        lensStep(camera, mode, direction, (error) => notify(`ONVIF · ${String(error)}`, "error"));
+        return mode === "zoom" ? `ZOOM ${direction > 0 ? "+" : "−"}` : `FOCUS ${direction > 0 ? "FAR" : "NEAR"}`;
+      },
+      frames: { own: size(camera.id), other: size(other) },
+      streaming: streaming(camera),
+      setStreaming: (on) => setStreamOverride((current) => ({ ...current, [camera.id]: on })),
+      restart: () => restartStream(camera.id),
+      setView,
+      swap: () => setSwapped((value) => !value),
+      openDrawer: () => {
+        setSystemOpen(false);
+        setDrawer(camera.id);
+      },
+      openSystem: (tab) => {
+        setDrawer(null);
+        openSystem(tab);
+      },
+      addGuide: addGuideLine,
+      captureBos: () => setBosCapture((count) => count + 1),
+      alignment,
+      rangefinder: { continuous: rangefinder.continuous, once: rangeOnce, setContinuous: rangeContinuous },
+      recording: { active: recordingControl.active, start: recordingControl.start, stop: recordingControl.stop, notReady },
+      jog,
+      platform: {
+        testing: platformTesting,
+        test: platformTest,
+        rocking,
+        start: (index) => {
+          const profile = config.profiles[index];
+          const error = profile ? profileError(profile) : "Нет такого профиля";
+          if (!profile || error) return notify(error ?? "Нет такого профиля", "error");
+          startRockingProfile(config.platformIp, config.platformPort, profile)
+            .then(() => notify(`Качка · ${profile.name}`))
+            .catch((reason) => notify(`Качка не запущена: ${String(reason)}`, "error"));
+        },
+        stop: () => {
+          stopRockingProfile(config.platformIp, config.platformPort)
+            .then(() => notify("Качка остановлена, оси получили стоп"))
+            .catch((reason) => notify(`Стоп не доставлен: ${String(reason)}`, "error"));
+        },
+      },
+    });
+  };
   const pane = (camera: CameraConfig) => (
     // Keyed, so swapping the panes moves them instead of reopening both streams.
     <VideoPane
       key={camera.id}
       camera={camera}
       label={camera.id === "camera1" ? label1 : label2}
+      ring={ringCamera === camera.id ? ringFor(camera) : null}
+      onRing={onRing}
+      overlay={overlayFor(camera)}
       jog={jog}
       streaming={streaming(camera)}
       restartKey={restartKeys[camera.id]}
@@ -972,10 +1207,16 @@ export default function App() {
       range={rangeFor(camera)}
       sight={sightFor(camera)}
       bosCapture={camera.id === "camera2" ? bosCapture : 0}
+      guides={guidesOn(config.guides, camera.id) ? config.guides : null}
+      onGuides={setGuideLines}
+      platformLabel={platformLabel}
+      platformTesting={platformTesting}
+      onPlatformTest={platformTest}
     />
   );
   const drawerStream = (camera: CameraConfig) => ({
     video: video[camera.id],
+    otherVideo: video[camera.id === "camera1" ? "camera2" : "camera1"],
     streaming: streaming(camera),
     onStreamingChange: (on: boolean) => setStreamOverride((current) => ({ ...current, [camera.id]: on })),
     onRestartStream: () => restartStream(camera.id),
@@ -1051,6 +1292,14 @@ export default function App() {
             <Target /> Дальномер
           </button>
           <button
+            className={config.guides.enabled ? "active" : ""}
+            onClick={() => setConfig((current) => ({ ...current, guides: { ...current.guides, enabled: !current.guides.enabled } }))}
+            type="button"
+            title={`Линии поверх картинок, одни и те же в обоих окнах · G — показать/скрыть · H / V — новая горизонтальная / вертикальная · линии и обрезка кадра: Система → Сведение${config.guides.lines.length ? "" : " · линий пока нет"}`}
+          >
+            <Grid3x3 /> Линии
+          </button>
+          <button
             className={`${config.alignment.enabled ? "active" : ""} ${alignment.state === "aligned" ? "aligned" : ""}`}
             onClick={() => setConfig((current) => ({ ...current, alignment: { ...current.alignment, enabled: !current.alignment.enabled } }))}
             type="button"
@@ -1094,6 +1343,7 @@ export default function App() {
           recording={recordingControl}
           rangefinder={rangefinder}
           alignment={alignment}
+          video={video}
           onRange={rangeOnce}
           onRangeContinuous={rangeContinuous}
           notify={notify}

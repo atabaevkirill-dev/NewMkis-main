@@ -1,7 +1,9 @@
 import { memo, useEffect, useMemo, useRef } from "react";
+import type { CSSProperties } from "react";
 import { diagLog, inTauri, startCameraStream } from "./api";
 import type { BosEvent, BosRequest, BosResponse, BosSettings } from "./bos";
 import { OFF_STATS } from "./config";
+import type { Box } from "./frame";
 import { paletteFilter, paletteLut } from "./thermal";
 import type { BosConfig, CameraConfig, PaletteId, StreamEvent, VideoStats } from "./types";
 
@@ -22,7 +24,7 @@ const NO_SIGNAL_MS = 2000;
  * Renders one camera stream. Encoded H.264/H.265 frames arrive from the native RTSP client and are
  * decoded by WebCodecs (hardware decoder when available) straight onto the canvas.
  */
-export const VideoSurface = memo(function VideoSurface({ camera, active, restartKey, onStats, onCanvas, palette = "camera", bos = null, bosCapture = 0, onBos }: {
+export const VideoSurface = memo(function VideoSurface({ camera, active, restartKey, onStats, onCanvas, palette = "camera", bos = null, bosCapture = 0, onBos, crop = null }: {
   camera: CameraConfig;
   active: boolean;
   /** Changing it reopens the stream, e.g. after the password was changed. */
@@ -37,6 +39,11 @@ export const VideoSurface = memo(function VideoSurface({ camera, active, restart
   /** Changing it captures a new BOS reference. */
   bosCapture?: number;
   onBos?: (event: BosEvent) => void;
+  /**
+   * Cropped picture: where the whole frame goes in the pane (larger than the pane where it is cut off) and the
+   * clip that hides the cut-off part; null shows the whole frame fitted to the pane.
+   */
+  crop?: { canvas: Box; clip: string } | null;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const bosCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -54,6 +61,11 @@ export const VideoSurface = memo(function VideoSurface({ camera, active, restart
   const bosSettingsRef = useRef<BosSettings | null>(null);
   bosSettingsRef.current = bos ? { view: bos.view, reference: bos.reference, gain: bos.gain, window: bos.window, average: bos.average, lut, flipX, flipY } : null;
   const bosOn = bos !== null;
+  const mirror = flipX || flipY ? `scale(${flipX ? -1 : 1}, ${flipY ? -1 : 1})` : undefined;
+  // The canvas keeps the whole frame (alignment and recordings read it); a crop only places and clips the element.
+  const placed: CSSProperties = crop
+    ? { left: crop.canvas.left, top: crop.canvas.top, width: crop.canvas.width, height: crop.canvas.height, objectFit: "fill", clipPath: crop.clip }
+    : {};
 
   // BOS: frames are copied to a worker that answers with the schlieren picture for the second canvas.
   useEffect(() => {
@@ -312,14 +324,14 @@ export const VideoSurface = memo(function VideoSurface({ camera, active, restart
         ref={canvasRef}
         className="video-canvas"
         data-camera={id}
-        style={{ filter: paletteFilter(palette) ?? undefined, transform: flipX || flipY ? `scale(${flipX ? -1 : 1}, ${flipY ? -1 : 1})` : undefined }}
+        style={{ ...placed, filter: paletteFilter(palette) ?? undefined, transform: mirror }}
       />
       {bosOn && (
         <canvas
           ref={bosCanvasRef}
           className="bos-canvas"
           data-camera={id}
-          style={{ opacity: bos.opacity, transform: flipX || flipY ? `scale(${flipX ? -1 : 1}, ${flipY ? -1 : 1})` : undefined }}
+          style={{ ...placed, opacity: bos.opacity, transform: mirror }}
         />
       )}
     </>

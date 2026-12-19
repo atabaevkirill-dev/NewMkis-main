@@ -12,6 +12,8 @@ import type {
   VideoStats,
 } from "./types";
 import { BOS_LIMITS, BOS_REFERENCES, BOS_VIEWS } from "./bos";
+import { normalizeCrop, normalizeGuides } from "./frame";
+import { normalizeOverlay } from "./overlay";
 import { PALETTES, defaultThermal } from "./thermal";
 
 export const SCHEMA_VERSION = 5;
@@ -109,7 +111,7 @@ export function defaultReticles(): ReticleConfig[] {
 
 export function createDefaultConfig(): AppConfig {
   const camera = (id: CameraConfig["id"], name: string, ip: string, streamPath: string, profile: string): CameraConfig => ({
-    id, name, ip, onvifPort: 80, rtspPort: 554, streamAuto: true, streamPath, username: "admin", profile, autoConnect: true, osd: false, flipX: false, flipY: false, zoomStepPercent: 0.1, focusStepPercent: 2, reticles: defaultReticles(),
+    id, name, ip, onvifPort: 80, rtspPort: 554, streamAuto: true, streamPath, username: "admin", profile, autoConnect: true, osd: false, flipX: false, flipY: false, crop: { width: 1, height: 1 }, zoomStepPercent: 0.1, focusStepPercent: 2, reticles: defaultReticles(),
     // Measuring points and frame extremes are on by default only for the thermal camera.
     thermal: defaultThermal(id === "camera2"),
   });
@@ -143,7 +145,7 @@ export function createDefaultConfig(): AppConfig {
     hiddenModules: [],
     moduleNames: {},
     reticlesLinked: false,
-    jog: { panSpeed: 10, tiltSpeed: 5, invertPan: false, invertTilt: false },
+    jog: { panSpeed: 10, tiltSpeed: 5, invertPan: false, invertTilt: false, homePan: 0, homeTilt: 0 },
     profiles: Array.from({ length: 5 }, (_, index) => ({
       id: index + 1,
       name: `Профиль ${index + 1}`,
@@ -160,6 +162,8 @@ export function createDefaultConfig(): AppConfig {
     recording: { camera1: true, camera2: true, directory: "", format: "mp4", layout: "separate", splitReticles: true, splitThermal: true, stopAfterMinutes: 0, segmentMinutes: 30, includeMetadata: true, includeEncryptedSecrets: false },
     report: { serialNumber: "", operator: "" },
     alignment: { enabled: false, tolerancePx: 3, stableMs: 1200, minScore: 0.3, scaleMin: 0.2, scaleMax: 6, sound: true },
+    guides: { enabled: false, panes: "both", color: "#22d3ee", opacity: 0.85, lines: [] },
+    overlay: { enabled: false, target: "camera1", mode: "blend", anchor: "axes", opacity: 0.5, scale: 1, wipe: 0.5 },
   };
 }
 
@@ -228,6 +232,7 @@ function normalizeCamera(defaults: CameraConfig, stored: unknown): CameraConfig 
   return {
     ...camera,
     id: defaults.id,
+    crop: normalizeCrop(isRecord(stored) ? stored.crop : undefined),
     zoomStepPercent: clamp(camera.zoomStepPercent, LENS_STEP_LIMITS),
     focusStepPercent: clamp(camera.focusStepPercent, LENS_STEP_LIMITS),
     reticles: defaults.reticles.map((reticle, index) => normalizeReticle(reticle, reticles[index])),
@@ -276,6 +281,8 @@ export function migrateConfig(stored: unknown): AppConfig {
   config.cameras = [normalizeCamera(defaults.cameras[0], cameras[0]), normalizeCamera(defaults.cameras[1], cameras[1])];
   config.profiles = defaults.profiles.map((profile, index) => ({ ...mergeShape(profile, profiles[index]), id: profile.id }));
   config.modules = normalizeModules(stored.modules);
+  config.guides = normalizeGuides(defaults.guides, stored.guides);
+  config.overlay = normalizeOverlay(defaults.overlay, stored.overlay);
   config.moduleNames = normalizeModuleNames(stored.moduleNames);
   config.productTitle = config.productTitle.trim().slice(0, MAX_TITLE_LENGTH);
   config.report = {
@@ -315,6 +322,8 @@ export function migrateConfig(stored: unknown): AppConfig {
   alignment.scaleMin = clamp(alignment.scaleMin, ALIGNMENT_LIMITS.scale);
   alignment.scaleMax = clamp(alignment.scaleMax, ALIGNMENT_LIMITS.scale);
   if (alignment.scaleMin >= alignment.scaleMax) [alignment.scaleMin, alignment.scaleMax] = [0.2, 6];
+  config.jog.homePan = clamp(config.jog.homePan, [-PLATFORM_LIMITS.pan, PLATFORM_LIMITS.pan]);
+  config.jog.homeTilt = clamp(config.jog.homeTilt, [PLATFORM_LIMITS.tiltMin, PLATFORM_LIMITS.tiltMax]);
   config.recording.stopAfterMinutes = Math.round(clamp(config.recording.stopAfterMinutes, [0, 1440]));
   config.recording.includeEncryptedSecrets = false;
   config.schemaVersion = SCHEMA_VERSION;

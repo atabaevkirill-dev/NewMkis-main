@@ -1,11 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
-import { platformJog, platformKeepalive, platformStop, type JogDirection } from "./api";
+import { platformHome, platformJog, platformKeepalive, platformStop, type JogDirection } from "./api";
+import { AXES, sentDirection } from "./jog";
 import type { JogConfig, Notify } from "./types";
 
 const KEEPALIVE_MS = 250;
-const LABELS: Record<JogDirection, string> = { left: "ВЛЕВО", right: "ВПРАВО", up: "ВВЕРХ", down: "ВНИЗ" };
-const OPPOSITE: Record<JogDirection, JogDirection> = { left: "right", right: "left", up: "down", down: "up" };
+const LABELS: Record<JogDirection, string> = {
+  left: "ВЛЕВО",
+  right: "ВПРАВО",
+  up: "ВВЕРХ",
+  down: "ВНИЗ",
+  upLeft: "ВВЕРХ-ВЛЕВО",
+  upRight: "ВВЕРХ-ВПРАВО",
+  downLeft: "ВНИЗ-ВЛЕВО",
+  downRight: "ВНИЗ-ВПРАВО",
+};
 
 export interface JogControl {
   /** Pointer handlers for a hold-to-move button. */
@@ -17,6 +26,8 @@ export interface JogControl {
   };
   /** Stops both axes even when no jog is active (STOP button, Esc). */
   stopNow: () => void;
+  /** Sends both axes to the home position (one click, not held); any stop cancels the move. */
+  home: () => void;
 }
 
 /**
@@ -55,12 +66,12 @@ export function useJog(target: { ip: string; port: number; label: string }, spee
     active.current = direction;
     clearTimer();
     const { target: { ip, port, label }, speeds: { panSpeed, tiltSpeed, invertPan, invertTilt }, notify: report } = latest.current;
-    const speed = direction === "left" || direction === "right" ? panSpeed : tiltSpeed;
+    const [pan, tilt] = AXES[direction];
+    const speeds = [pan ? `PAN ${panSpeed}°/с` : "", tilt ? `TILT ${tiltSpeed}°/с` : ""].filter(Boolean).join(" ");
     timer.current = window.setInterval(() => void platformKeepalive().catch(() => undefined), KEEPALIVE_MS);
     // Inversion changes only what is sent: the button keeps its meaning on screen.
-    const sent = (invertPan && (direction === "left" || direction === "right")) || (invertTilt && (direction === "up" || direction === "down")) ? OPPOSITE[direction] : direction;
-    platformJog(ip, port, sent, speed)
-      .then((reply) => report(`${label} · ${LABELS[direction]} ${speed}°/с · ${reply}`))
+    platformJog(ip, port, sentDirection(direction, invertPan, invertTilt), panSpeed, tiltSpeed)
+      .then((reply) => report(`${label} · ${LABELS[direction]} ${speeds} · ${reply}`))
       .catch((error) => {
         if (active.current === direction) {
           active.current = null;
@@ -96,5 +107,13 @@ export function useJog(target: { ip: string; port: number; label: string }, spee
       onLostPointerCapture: () => stop(false),
     }),
     stopNow: () => stop(true),
+    home: () => {
+      // A held move (there is none with a single pointer, but a stale one must not keep its lease) gives way.
+      active.current = null;
+      clearTimer();
+      const { target: { ip, port, label }, speeds: { panSpeed, tiltSpeed, homePan, homeTilt }, notify: report } = latest.current;
+      report(`${label} · ДОМОЙ: PAN ${homePan}° TILT ${homeTilt}° · СТОП или Esc прерывают`);
+      platformHome(ip, port, homePan, homeTilt, panSpeed, tiltSpeed).catch((error) => report(`${label} · домой: ${String(error)}`, "error"));
+    },
   }), [start, stop]);
 }

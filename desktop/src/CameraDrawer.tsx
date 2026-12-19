@@ -4,10 +4,12 @@ import { getSecret, hasSecret, setSecret, thermalReset } from "./api";
 import { lensStep } from "./lens";
 import { LENS_STEP_LIMITS, RETICLE_COLORS, RETICLE_LIMITS, RETICLE_STYLES, clamp, defaultReticles, isIPv4, isStreamPath } from "./config";
 import { NumberField, Section, Toggle } from "./ui";
+import { CropEditor } from "./FrameEditors";
+import { isCropped, keptSize } from "./frame";
 import { ThermalEditor } from "./ThermalLayer";
 import type { CameraConfig, FoundCamera, Notify, ProbeResult, ReticleConfig, ReticleStyle, ThermalReadings, VideoStats } from "./types";
 
-type SectionId = "network" | "lens" | "reticle" | "thermal" | "display";
+type SectionId = "network" | "lens" | "reticle" | "thermal" | "frame" | "display";
 const REVEAL_MS = 10_000;
 
 function SecretField({ cameraId, label = "Пароль", notify, onStored }: { cameraId: string; label?: string; notify: Notify; onStored: () => void }) {
@@ -263,13 +265,15 @@ function ReticleEditor({ reticles, onChange, linked, onLinkedChange, bothLabel }
   );
 }
 
-export function CameraDrawer({ camera, side, label, otherLabel, probe, video, streaming, onStreamingChange, onRestartStream, found, discovering, onDiscover, onPick, otherIp, thermal, onBosCapture, reticlesLinked, onClose, onChange, onReticlesChange, onReticlesLinkedChange, onProbe, notify }: {
+export function CameraDrawer({ camera, side, label, otherLabel, probe, video, otherVideo, streaming, onStreamingChange, onRestartStream, found, discovering, onDiscover, onPick, otherIp, thermal, onBosCapture, reticlesLinked, onClose, onChange, onReticlesChange, onReticlesLinkedChange, onProbe, notify }: {
   camera: CameraConfig;
   side: "left" | "right";
   label: string;
   otherLabel: string;
   probe: ProbeResult | undefined;
   video: VideoStats;
+  /** Live state of the other camera's stream (its frame size for «crop like CAM 02»). */
+  otherVideo: VideoStats;
   streaming: boolean;
   onStreamingChange: (on: boolean) => void;
   onRestartStream: () => void;
@@ -433,6 +437,24 @@ export function CameraDrawer({ camera, side, label, otherLabel, probe, video, st
               onChange={(next) => onChange({ thermal: next })}
               onRetry={() => void thermalReset(camera.id)}
               onBosCapture={onBosCapture}
+            />
+          </Section>
+        )}
+
+        {camera.id === "camera1" && (
+          <Section
+            title="Кадр · обрезка"
+            badge={isCropped(camera.crop) ? (video.width && video.height ? keptSize({ width: video.width, height: video.height }, camera.crop) : "обрезан") : undefined}
+            open={open === "frame"}
+            onToggle={() => toggle("frame")}
+          >
+            <CropEditor
+              crop={camera.crop}
+              frame={video.width && video.height ? { width: video.width, height: video.height } : null}
+              reference={otherVideo.width && otherVideo.height ? { width: otherVideo.width, height: otherVideo.height } : null}
+              label={label}
+              referenceLabel={otherLabel}
+              onChange={(crop) => onChange({ crop })}
             />
           </Section>
         )}
