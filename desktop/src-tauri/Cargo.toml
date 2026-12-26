@@ -1,6 +1,6 @@
 [package]
 name = "oncam-desktop"
-version = "0.3.0"
+version = "0.3.1"
 description = "MKIS100TEST axis alignment workstation"
 authors = ["ONCAM"]
 edition = "2021"
