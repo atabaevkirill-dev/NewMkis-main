@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Eye, EyeOff, RefreshCw, RotateCcw, Save, Trash2, X, Zap } from "lucide-react";
 import { getSecret, hasSecret, setSecret, thermalReset } from "./api";
-import { lensStep } from "./lens";
+import { CAMERA_SOURCES, isGige } from "./gige";
+import { HikrobotEditor, UceEditor } from "./GigeEditors";
+import { lensErrorText, lensStep } from "./lens";
 import { LENS_STEP_LIMITS, RETICLE_COLORS, RETICLE_LIMITS, RETICLE_STYLES, clamp, defaultReticles, isIPv4, isStreamPath } from "./config";
 import { NumberField, Section, Toggle } from "./ui";
 import { CropEditor } from "./FrameEditors";
@@ -106,7 +108,7 @@ function SecretField({ cameraId, label = "Пароль", notify, onStored }: { c
   );
 }
 
-/** ONVIF cameras found in the network; a click puts one into this slot and saves that. */
+/** Cameras found in the network; a click puts one into this slot and saves that. */
 function FoundList({ camera, found, discovering, onDiscover, onPick, otherIp, otherLabel }: {
   camera: CameraConfig;
   found: FoundCamera[] | null;
@@ -126,25 +128,26 @@ function FoundList({ camera, found, discovering, onDiscover, onPick, otherIp, ot
       </div>
       {found && found.length > 0 ? (
         found.map((item) => {
-          const current = item.ip === camera.ip;
-          const mark = current ? "эта камера" : item.ip === otherIp ? otherLabel : item.otherSubnet ? "другая подсеть" : "";
+          const current = item.ip === camera.ip && item.source === camera.source;
+          const unknown = item.source === "unknown";
+          const mark = unknown ? "не поддерживается" : current ? "эта камера" : item.ip === otherIp ? otherLabel : item.otherSubnet ? "другая подсеть" : "";
           return (
             <button
               key={item.ip}
               type="button"
               className={`found-row ${current ? "current" : ""}`}
-              disabled={current || item.otherSubnet}
+              disabled={current || unknown || item.otherSubnet}
               onClick={() => onPick(item)}
               title={item.otherSubnet ? "Вне сети этого ПК: задайте камере адрес из сети ПК утилитой производителя" : `Подключить ${item.ip} как эту камеру`}
             >
               <code>{item.ip}</code>
-              <span>{[item.hardware, item.name].filter(Boolean).join(" · ") || "ONVIF"}</span>
+              <span>{[item.hardware, item.name].filter(Boolean).join(" · ") || (item.source === "rtsp" ? "ONVIF" : "GigE Vision")}</span>
               {mark && <em>{mark}</em>}
             </button>
           );
         })
       ) : (
-        <small className="found-empty">{discovering || found === null ? "Поиск камер ONVIF…" : "Камеры ONVIF не найдены"}</small>
+        <small className="found-empty">{discovering || found === null ? "Поиск камер…" : "Камеры не найдены"}</small>
       )}
     </div>
   );
@@ -300,7 +303,7 @@ export function CameraDrawer({ camera, side, label, otherLabel, probe, video, ot
   const accent = camera.id === "camera1" ? "blue" : "amber";
   const toggle = (id: SectionId) => setOpen((current) => (current === id ? null : id));
   const step = (mode: "zoom" | "focus", direction: 1 | -1) =>
-    lensStep(camera, mode, direction, (error) => notify(`${label} · ${String(error)}`, "error"));
+    lensStep(camera, mode, direction, (error) => notify(`${label} · ${lensErrorText(camera, error)}`, "error"));
   const enabledReticles = camera.reticles.filter((reticle) => reticle.enabled).length;
   // Opening the drawer looks for cameras, so the list is current when the operator needs it.
   const discoverRef = useRef(onDiscover);
@@ -328,12 +331,23 @@ export function CameraDrawer({ camera, side, label, otherLabel, probe, video, ot
 
       <div className="drawer-body">
         <Section title="Сеть и доступ" open={open === "network"} onToggle={() => toggle("network")}>
+          <div className="setting-line">
+            <span>Источник</span>
+            <div className="segmented">
+              {CAMERA_SOURCES.map((source) => (
+                <button key={source.value} type="button" className={camera.source === source.value ? "active" : ""} title={source.title} onClick={() => onChange({ source: source.value })}>
+                  {source.label}
+                </button>
+              ))}
+            </div>
+          </div>
           <div className="form-grid">
             <label className={`field wide ${isIPv4(camera.ip) ? "" : "invalid"}`}>
               <span>IP-адрес</span>
               <input value={camera.ip} spellCheck={false} onChange={(event) => onChange({ ip: event.target.value.trim() })} />
             </label>
             <FoundList camera={camera} found={found} discovering={discovering} onDiscover={onDiscover} onPick={onPick} otherIp={otherIp} otherLabel={otherLabel} />
+            {!isGige(camera) && (<>
             <NumberField label="ONVIF порт" value={camera.onvifPort} integer min={1} max={65535} onChange={(onvifPort) => onChange({ onvifPort })} />
             <NumberField label="RTSP порт" value={camera.rtspPort} integer min={1} max={65535} onChange={(rtspPort) => onChange({ rtspPort })} />
             <label className="field wide">
@@ -361,8 +375,12 @@ export function CameraDrawer({ camera, side, label, otherLabel, probe, video, ot
                 onChange={(event) => onChange({ streamPath: event.target.value.trim() })}
               />
             </label>
+            </>)}
           </div>
-          {!camera.streamAuto && (
+          {isGige(camera) && (
+            <p className="hint">Видео без сжатия: гигабитный порт, Jumbo Packet 9014 на сетевой карте, адрес ПК в подсети камеры. Пароль не нужен.</p>
+          )}
+          {!isGige(camera) && !camera.streamAuto && (
             <p className="hint">
               Путь зависит от производителя: Uniview <code>/media/video1</code>, Dahua <code>/cam/realmonitor?channel=1&amp;subtype=0</code>, Beward <code>/av0_0</code>
             </p>
@@ -393,6 +411,13 @@ export function CameraDrawer({ camera, side, label, otherLabel, probe, video, ot
           </div>
         </Section>
 
+        {isGige(camera) ? (
+        <Section title={camera.source === "hikrobot" ? "Камера · Hikrobot" : "Ядро · UCE1212"} open={open === "lens"} onToggle={() => toggle("lens")}>
+          {camera.source === "hikrobot"
+            ? <HikrobotEditor camera={camera} onChange={(hikrobot) => onChange({ hikrobot })} />
+            : <UceEditor camera={camera} notify={notify} />}
+        </Section>
+        ) : (
         <Section title="Объектив · ONVIF" open={open === "lens"} onToggle={() => toggle("lens")}>
           <div className="lens-grid">
             <span>ZOOM</span>
@@ -412,6 +437,7 @@ export function CameraDrawer({ camera, side, label, otherLabel, probe, video, ot
           </div>
           <p className="hint">Одно деление колеса или нажатие — один шаг. Колесо над видео — zoom · ПКМ + колесо — focus</p>
         </Section>
+        )}
 
         <Section title="Перекрестие" badge={`${enabledReticles}/3${reticlesLinked ? " · оба окна" : ""}`} open={open === "reticle"} onToggle={() => toggle("reticle")}>
           <ReticleEditor
@@ -426,7 +452,7 @@ export function CameraDrawer({ camera, side, label, otherLabel, probe, video, ot
         {camera.id === "camera2" && (
           <Section
             title="Тепловизор"
-            badge={`${camera.thermal.spots.filter((spot) => spot.enabled).length}/3${camera.thermal.bos.enabled ? " · BOS" : ""}${thermal?.error ? " · ошибка" : ""}`}
+            badge={`${isGige(camera) ? "без температур" : `${camera.thermal.spots.filter((spot) => spot.enabled).length}/3`}${camera.thermal.bos.enabled ? " · BOS" : ""}${thermal?.error ? " · ошибка" : ""}`}
             open={open === "thermal"}
             onToggle={() => toggle("thermal")}
           >
@@ -480,14 +506,16 @@ export function CameraDrawer({ camera, side, label, otherLabel, probe, video, ot
           <p className="hint">Отражение видно на экране, в сплит-записи, в сведении и точках тепловизора. Отдельная запись без перекодирования остаётся как отдаёт камера. Кнопки поворотки инвертируются отдельно (TL.0009 → «Инверт PAN/TILT»).</p>
           <div className="setting-line">
             <span>
-              OSD камеры <small>имя · FPS · ONVIF</small>
+              OSD камеры <small>имя · FPS · протокол</small>
             </span>
             <Toggle value={camera.osd} onChange={(osd) => onChange({ osd })} />
           </div>
-          <div className="setting-line">
-            <span>Профиль потока</span>
-            <strong>{camera.profile}</strong>
-          </div>
+          {!isGige(camera) && (
+            <div className="setting-line">
+              <span>Профиль потока</span>
+              <strong>{camera.profile}</strong>
+            </div>
+          )}
         </Section>
       </div>
     </aside>

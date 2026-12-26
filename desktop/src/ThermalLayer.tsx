@@ -5,6 +5,7 @@ import { thermalMeasure, thermalParamsGet, thermalParamsSet } from "./api";
 import { BOS_LIMITS, BOS_REFERENCES, BOS_VIEWS, bosScale } from "./bos";
 import { clamp } from "./config";
 import { PALETTES, findExtremes, formatTemperature, paletteFilterId, paletteGradient, paletteTable, wantsExtremes, type Point } from "./thermal";
+import { isGige } from "./gige";
 import { NumberField, Toggle } from "./ui";
 import type { BosConfig, BosReference, BosView, CameraConfig, MeasureParams, PaletteId, ThermalConfig, ThermalReadings, ThermalSpot, ThermalUnit } from "./types";
 
@@ -90,7 +91,9 @@ export function ThermalLayer({ camera, frameWidth, frameHeight, paneRef, onSpots
   const onReadingsRef = useRef(onReadings);
   onReadingsRef.current = onReadings;
   const { id, ip, onvifPort, username } = camera;
-  const measuring = thermal.spots.some((spot) => spot.enabled) || wantsExtremes(thermal);
+  // The UCE1212 core sends a picture without temperatures: the extremes are marked, no point is measured.
+  const radiometric = !isGige(camera);
+  const measuring = (radiometric && thermal.spots.some((spot) => spot.enabled)) || wantsExtremes(thermal);
 
   useEffect(() => {
     const report = (next: ThermalReadings | null) => {
@@ -112,7 +115,7 @@ export function ThermalLayer({ camera, frameWidth, frameHeight, paneRef, onSpots
         // Points and markers live in the picture as shown; the camera and the canvas use its own
         // orientation. Mirroring is its own inverse, so one function converts both ways.
         const orient = (point: Point): Point => ({ x: current.flipX ? 1 - point.x : point.x, y: current.flipY ? 1 - point.y : point.y });
-        const slots = config.spots.flatMap((spot, index) => (spot.enabled ? [index] : []));
+        const slots = radiometric ? config.spots.flatMap((spot, index) => (spot.enabled ? [index] : [])) : [];
         const points: [number, number][] = slots.map((index) => {
           const point = orient(config.spots[index]);
           return [point.x, point.y];
@@ -120,7 +123,7 @@ export function ThermalLayer({ camera, frameWidth, frameHeight, paneRef, onSpots
         if (extremes) points.push([extremes.hot.x, extremes.hot.y], [extremes.cold.x, extremes.cold.y]);
         let values: (number | null)[] = points.map(() => null);
         let error: string | null = null;
-        if (points.length) {
+        if (points.length && radiometric) {
           try {
             values = await thermalMeasure(current, points);
           } catch (failure) {
@@ -145,7 +148,7 @@ export function ThermalLayer({ camera, frameWidth, frameHeight, paneRef, onSpots
       window.clearInterval(timer);
       report(null);
     };
-  }, [measuring, id, ip, onvifPort, username, paneRef]);
+  }, [measuring, radiometric, id, ip, onvifPort, username, paneRef]);
 
   const fraction = (event: { clientX: number; clientY: number }) => {
     const rect = layerRef.current?.getBoundingClientRect();
@@ -157,6 +160,7 @@ export function ThermalLayer({ camera, frameWidth, frameHeight, paneRef, onSpots
   const place = (event: ReactMouseEvent) => {
     const at = fraction(event);
     if (!at) return;
+    if (!radiometric) return indicate("ЭТА КАМЕРА НЕ ПЕРЕДАЁТ ТЕМПЕРАТУРУ");
     const free = thermal.spots.findIndex((spot) => !spot.enabled);
     if (free < 0) return indicate("ВСЕ 3 ТОЧКИ ЗАНЯТЫ · ДВОЙНОЙ ЩЕЛЧОК ПО ТОЧКЕ УБИРАЕТ ЕЁ");
     onSpotsChange(thermal.spots.map((spot, index) => (index === free ? { enabled: true, ...at } : spot)));
@@ -214,7 +218,7 @@ export function ThermalLayer({ camera, frameWidth, frameHeight, paneRef, onSpots
         </div>
       )}
       {thermal.spots.map((spot, index) => {
-        if (!spot.enabled) return null;
+        if (!spot.enabled || !radiometric) return null;
         const dragging = drag?.index === index;
         const at = dragging ? drag : spot;
         return (
@@ -444,6 +448,7 @@ export function ThermalEditor({ camera, thermal, readings, onChange, onRetry, on
   onBosCapture: () => void;
 }) {
   const patch = (update: Partial<ThermalConfig>) => onChange({ ...thermal, ...update });
+  const radiometric = !isGige(camera);
   const patchSpot = (slot: number, update: Partial<ThermalSpot>) => patch({ spots: thermal.spots.map((spot, index) => (index === slot ? { ...spot, ...update } : spot)) });
   return (
     <div className="thermal-editor">
@@ -468,7 +473,7 @@ export function ThermalEditor({ camera, thermal, readings, onChange, onRetry, on
         <span>▼ Самая холодная точка <small>{formatTemperature(readings?.cold?.value)}</small></span>
         <Toggle value={thermal.coldSpot} onChange={(coldSpot) => patch({ coldSpot })} />
       </div>
-      {thermal.spots.map((spot, index) => (
+      {radiometric && thermal.spots.map((spot, index) => (
         <div key={index} className="spot-row">
           <Crosshair />
           <strong>T{index + 1}</strong>
@@ -479,16 +484,18 @@ export function ThermalEditor({ camera, thermal, readings, onChange, onRetry, on
           <Toggle value={spot.enabled} onChange={(enabled) => patchSpot(index, { enabled })} title={`Точка T${index + 1}`} />
         </div>
       ))}
-      <div className="slider-row">
-        <span>Единица</span>
-        <select value={thermal.unit} onChange={(event) => patch({ unit: event.target.value as ThermalUnit })}>
-          {UNIT_LABELS.map((item) => (
-            <option key={item.value} value={item.value}>{item.label}</option>
-          ))}
-        </select>
-      </div>
+      {radiometric && (
+        <div className="slider-row">
+          <span>Единица</span>
+          <select value={thermal.unit} onChange={(event) => patch({ unit: event.target.value as ThermalUnit })}>
+            {UNIT_LABELS.map((item) => (
+              <option key={item.value} value={item.value}>{item.label}</option>
+            ))}
+          </select>
+        </div>
+      )}
       <BosEditor bos={thermal.bos} onChange={(bos) => patch({ bos })} onCapture={onBosCapture} />
-      <CameraParams camera={camera} />
+      {radiometric && <CameraParams camera={camera} />}
       {readings?.error && (
         <div className="thermal-status">
           <p className="hint error">{readings.error}</p>
@@ -496,7 +503,9 @@ export function ThermalEditor({ camera, thermal, readings, onChange, onRetry, on
         </div>
       )}
       <p className="hint">
-        Двойной щелчок по видео ставит точку, перетаскивание двигает, двойной щелчок по точке убирает. Температуру измеряет камера (HTTP API, пароль веб-интерфейса). Палитры перекрашивают картинку «белый горячий».
+        {radiometric
+          ? "Двойной щелчок по видео ставит точку, перетаскивание двигает, двойной щелчок по точке убирает. Температуру измеряет камера (HTTP API, пароль веб-интерфейса). Палитры перекрашивают картинку «белый горячий»."
+          : "Камера передаёт картинку без температур: крайние точки ищутся по яркости. Палитры здесь перекрашивают картинку «белый горячий» — в ядре оставьте её же."}
       </p>
     </div>
   );

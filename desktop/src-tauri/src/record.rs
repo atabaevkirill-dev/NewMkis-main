@@ -2,7 +2,7 @@
 //! fragmented MP4 (no transcoding, no FFmpeg). Every group of pictures becomes one `moof`+`mdat`
 //! fragment, so a crash or power loss costs at most the last fragment; the file stays playable.
 
-use retina::codec::VideoParameters;
+use crate::video::VideoFormat;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -316,7 +316,8 @@ pub struct CameraRecorder {
     pub settings: RecordSettings,
     source: Source,
     segment: Option<Segment>,
-    sample_entry: Option<(Vec<u8>, VideoParameters)>,
+    /// Format of the file being written, with its MP4 sample entry.
+    format: Option<(Vec<u8>, VideoFormat)>,
     clock_rate: u32,
     last_report: Instant,
     failed: bool,
@@ -324,7 +325,7 @@ pub struct CameraRecorder {
 
 impl CameraRecorder {
     pub fn new(settings: RecordSettings, source: Source, clock_rate: u32) -> Self {
-        Self { settings, source, segment: None, sample_entry: None, clock_rate, last_report: Instant::now(), failed: false }
+        Self { settings, source, segment: None, format: None, clock_rate, last_report: Instant::now(), failed: false }
     }
 
     fn event(&self, state: &'static str, message: Option<String>) -> RecordingEvent {
@@ -341,15 +342,15 @@ impl CameraRecorder {
         if !self.settings.include_metadata {
             return;
         }
-        let Some((_, params)) = &self.sample_entry else { return };
-        let (width, height) = params.pixel_dimensions();
+        let Some((_, format)) = &self.format else { return };
+        let (width, height) = format.size;
         let metadata = json!({
             "software": format!("MKIS100TEST {}", env!("CARGO_PKG_VERSION")),
             "product": self.settings.title,
             "camera": self.source.camera_id,
             "cameraName": self.settings.camera_name(&self.source.camera_id),
             "source": self.source.url,
-            "codec": params.rfc6381_codec(),
+            "codec": format.codec,
             "width": width,
             "height": height,
             "startedUtc": started_utc,
@@ -364,7 +365,7 @@ impl CameraRecorder {
     }
 
     fn open_segment(&mut self, timestamp: i64) -> std::io::Result<()> {
-        let Some((entry, params)) = &self.sample_entry else { return Ok(()) };
+        let Some((entry, format)) = &self.format else { return Ok(()) };
         let now = crate::onvif::now_unix();
         let base = format!(
             "{}_{}_{}",
@@ -379,7 +380,7 @@ impl CameraRecorder {
             attempt += 1;
             path = directory.join(format!("{base}_{attempt}.mp4"));
         }
-        let (width, height) = params.pixel_dimensions();
+        let (width, height) = format.size;
         let init = init_segment(entry, width, height, self.clock_rate);
         let mut file = BufWriter::new(File::create(&path)?);
         file.write_all(&init)?;
@@ -411,11 +412,11 @@ impl CameraRecorder {
     }
 
     /// Feeds one access unit. Returns an event for the UI when something changed or once a second.
-    pub fn push(&mut self, params: &VideoParameters, key: bool, timestamp: i64, data: &[u8]) -> Option<RecordingEvent> {
+    pub fn push(&mut self, format: &VideoFormat, key: bool, timestamp: i64, data: &[u8]) -> Option<RecordingEvent> {
         if self.failed {
             return None;
         }
-        match self.try_push(params, key, timestamp, data) {
+        match self.try_push(format, key, timestamp, data) {
             Ok(changed) => {
                 if changed || self.last_report.elapsed() >= Duration::from_secs(1) {
                     self.last_report = Instant::now();
@@ -433,24 +434,21 @@ impl CameraRecorder {
         }
     }
 
-    fn try_push(&mut self, params: &VideoParameters, key: bool, timestamp: i64, data: &[u8]) -> std::io::Result<bool> {
+    fn try_push(&mut self, format: &VideoFormat, key: bool, timestamp: i64, data: &[u8]) -> std::io::Result<bool> {
         let mut changed = false;
-        let params_changed = self.sample_entry.as_ref().is_none_or(|(_, current)| current != params);
+        let format_changed = self.format.as_ref().is_none_or(|(_, current)| current != format);
         let segment_full = self.segment.as_ref().is_some_and(|segment| {
             segment.opened.elapsed() >= Duration::from_secs(u64::from(self.settings.segment_minutes) * 60)
         });
-        if key && (params_changed || segment_full || self.segment.is_none()) {
+        if key && (format_changed || segment_full || self.segment.is_none()) {
             // New parameters need a new init segment, so they start a new file too.
             if let Some(segment) = self.segment.as_mut() {
                 segment.flush_gop(timestamp)?;
             }
             self.close_segment()?;
-            if params_changed {
-                let entry = params
-                    .mp4_sample_entry()
-                    .build()
-                    .map_err(|error| std::io::Error::other(error.to_string()))?;
-                self.sample_entry = Some((entry, params.clone()));
+            if format_changed {
+                let entry = format.sample_entry.clone().map_err(std::io::Error::other)?;
+                self.format = Some((entry, format.clone()));
             }
             self.open_segment(timestamp)?;
             changed = true;

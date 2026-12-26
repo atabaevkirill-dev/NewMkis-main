@@ -1,4 +1,5 @@
 import { cameraLensStep } from "./api";
+import { coreZoomStep } from "./gige";
 import type { CameraConfig } from "./types";
 
 export type LensMode = "zoom" | "focus";
@@ -24,12 +25,23 @@ export function onLensSettled(listener: (id: CameraConfig["id"]) => void): () =>
   };
 }
 
+/** Error of a lens step as the operator sees it. */
+export const lensErrorText = (camera: CameraConfig, error: unknown) => (camera.source === "rtsp" ? `ONVIF · ${String(error)}` : String(error));
+
 /**
  * One lens step (wheel notch or button press). An idle camera gets it at once; steps arriving while
  * a command runs are merged into the next one, so fast scrolling never leaves a backlog that keeps
  * the lens moving after the wheel has stopped. Opposite steps cancel out.
  */
 export function lensStep(camera: CameraConfig, mode: LensMode, direction: 1 | -1, onError: (error: unknown) => void): void {
+  if (camera.source === "hikrobot") return onError(mode === "zoom" ? "Hikrobot: зум — кольцом на объективе" : "Hikrobot: фокус — кольцом на объективе");
+  if (camera.source === "uce1212") {
+    if (mode === "focus") return onError("UCE1212: фокус — вручную на объективе");
+    coreZoomStep(camera.ip, direction)
+      .catch(onError)
+      .finally(() => settledListeners.forEach((listener) => listener(camera.id)));
+    return;
+  }
   const queue = queues.get(camera.id) ?? { camera, busy: false, pending: { zoom: 0, focus: 0 }, onError };
   queues.set(camera.id, queue);
   queue.camera = camera;

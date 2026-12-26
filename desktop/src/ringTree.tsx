@@ -17,6 +17,7 @@ import {
   FlipVertical2,
   Focus,
   Gauge,
+  Grid2x2,
   Grid3x3,
   House,
   Image,
@@ -62,6 +63,7 @@ import type { AlignmentView } from "./alignment";
 import { BOS_LIMITS, BOS_REFERENCES, BOS_VIEWS } from "./bos";
 import { ALIGNMENT_LIMITS, LENS_STEP_LIMITS, PLATFORM_LIMITS, RANGEFINDER_LIMITS, RETICLE_COLORS, RETICLE_LIMITS, RETICLE_STYLES, SIGHT_LIMITS, SIGHT_STYLES, profileError } from "./config";
 import { addThirds, CROP_LIMITS, cropOf, cropToAspect, isCropped, keptSize, NO_CROP } from "./frame";
+import { HIKROBOT_LIMITS } from "./gige";
 import { OVERLAY_ANCHORS, OVERLAY_LIMITS, OVERLAY_MODES } from "./overlay";
 import type { RingChoice, RingCommand, RingGroup, RingNode, RingNumber, RingOption, RingToggle } from "./RadialMenu";
 import type { SystemTab } from "./SystemDrawer";
@@ -172,8 +174,32 @@ const seconds = (value: number) => (value >= 120 ? `${Math.round(value / 60)} м
 
 // ——— the rings ———
 
+/** A Hikrobot camera has a manual lens: its group holds exposure, gain and frame rate instead. */
+function hikrobotRing({ camera, patchCamera }: RingContext): (RingNode | null)[] {
+  const settings = camera.hikrobot;
+  const patch = (update: Partial<typeof settings>) => patchCamera({ hikrobot: { ...settings, ...update } });
+  return [
+    toggle("Автовыдержка", <Sun />, settings.exposureAuto, (exposureAuto) => patch({ exposureAuto })),
+    number("Выдержка", <Timer />, settings.exposureUs, HIKROBOT_LIMITS.exposureUs, 1, "мкс", (exposureUs) => patch({ exposureUs }), { curve: "log", disabled: settings.exposureAuto ? "Включена автовыдержка" : null }),
+    number("Частота кадров", <Video />, settings.fps, [HIKROBOT_LIMITS.fps[0], 30], 1, "к/с", (fps) => patch({ fps })),
+    null,
+    toggle("Автоусиление", <Contrast />, settings.gainAuto, (gainAuto) => patch({ gainAuto })),
+    number("Усиление", <Scaling />, settings.gainDb, [HIKROBOT_LIMITS.gainDb[0], 24], 0.1, "дБ", (gainDb) => patch({ gainDb }), { disabled: settings.gainAuto ? "Включено автоусиление" : null }),
+    toggle("Биннинг 2×2", <Grid2x2 />, settings.binning, (binning) => patch({ binning })),
+    null,
+  ];
+}
+
 function lensRing(ctx: RingContext): (RingNode | null)[] {
   const { camera, patchCamera, lens } = ctx;
+  if (camera.source === "hikrobot") return hikrobotRing(ctx);
+  // The core has a digital zoom in whole steps; its lens is focused by hand.
+  if (camera.source === "uce1212") {
+    return [
+      command("Зум +", <ZoomIn />, () => lens("zoom", 1), { keepOpen: true }), null, null, null,
+      command("Зум −", <ZoomOut />, () => lens("zoom", -1), { keepOpen: true }), null, null, null,
+    ];
+  }
   return [
     command("Зум +", <ZoomIn />, () => lens("zoom", 1), { keepOpen: true }),
     number("Шаг зума", <Scaling />, camera.zoomStepPercent, LENS_STEP_LIMITS, 0.01, "%", (zoomStepPercent) => patchCamera({ zoomStepPercent }), { curve: "log" }),
@@ -521,7 +547,7 @@ function systemRing(ctx: RingContext): (RingNode | null)[] {
 export function buildRing(ctx: RingContext): (RingNode | null)[] {
   const { config, camera, recording, rangefinder, platform } = ctx;
   return [
-    group("Объектив", <ZoomIn />, lensRing(ctx)),
+    camera.source === "hikrobot" ? group("Экспозиция", <Sun />, lensRing(ctx)) : group("Объектив", <ZoomIn />, lensRing(ctx)),
     group("Перекрестие", <Crosshair />, crosshairRing(ctx)),
     group("Картинка", camera.id === "camera2" ? <Palette /> : <Image />, pictureRing(ctx)),
     group("Совмещение", <Layers />, matchRing(ctx), config.overlay.enabled || config.alignment.enabled),

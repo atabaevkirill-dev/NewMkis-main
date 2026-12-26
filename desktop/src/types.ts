@@ -15,10 +15,15 @@ export interface ModuleView extends DeviceModule {
   hidden: boolean;
 }
 
-/** An ONVIF camera that answered WS-Discovery. */
+/** How a camera is connected: ONVIF/RTSP, or GigE Vision (a Hikrobot machine-vision camera, the UCE1212 thermal core). */
+export type CameraSource = "rtsp" | "hikrobot" | "uce1212";
+
+/** A camera that answered the search: ONVIF or GigE Vision. */
 export interface FoundCamera {
+  /** `unknown`: a GigE Vision camera of a make this app cannot show. */
+  source: CameraSource | "unknown";
   ip: string;
-  /** ONVIF (HTTP) port. */
+  /** ONVIF (HTTP) port, or the control port of a GigE Vision camera. */
   port: number;
   name: string;
   hardware: string;
@@ -184,9 +189,51 @@ export interface ThermalOverlayConfig {
   wipe: number;
 }
 
+export interface HikrobotSettings {
+  /** The camera chooses the exposure itself; otherwise `exposureUs`. */
+  exposureAuto: boolean;
+  exposureUs: number;
+  gainAuto: boolean;
+  gainDb: number;
+  fps: number;
+  /** 2×2 pixels into one: a quarter of the traffic, four times the light. */
+  binning: boolean;
+}
+
+/** What the camera itself reports (`hikrobot_status`). */
+export interface HikrobotStatus {
+  model: string;
+  serial: string;
+  version: string;
+  width: number;
+  height: number;
+  exposureUs: number;
+  exposureMaxUs: number;
+  gainDb: number;
+  gainMaxDb: number;
+  /** Frame rate reachable with the present settings. */
+  fps: number;
+  packetSize: number;
+}
+
+/** Settings of the UCE1212 thermal core; must match `CoreSetting` in gige.rs. */
+export type CoreSetting = "palette" | "tone" | "zoom" | "brightness" | "contrast" | "noiseReduction" | "detail" | "freeze" | "shutter" | "shutterCalibration" | "sceneCalibration" | "calibrationInterval" | "save";
+
+export interface CoreStatus {
+  /** Temperature of the detector itself, not of the scene. */
+  detectorCelsius: number;
+  firmware: string;
+  machineId: number;
+  calibrationMinutes: number;
+  adaptiveCompensation: boolean;
+}
+
 export interface CameraConfig {
   id: "camera1" | "camera2";
   name: string;
+  source: CameraSource;
+  /** Used with `source: "hikrobot"`. */
+  hikrobot: HikrobotSettings;
   ip: string;
   onvifPort: number;
   rtspPort: number;

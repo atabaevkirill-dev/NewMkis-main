@@ -1,4 +1,8 @@
 mod discovery;
+mod gige;
+mod gvcp;
+mod gvsp;
+mod h264;
 mod mp4fix;
 mod onvif;
 mod rangefinder;
@@ -951,6 +955,16 @@ fn probe_one(platform: &Platform, relay: &relay::Relay, target: ProbeTarget) -> 
             error: None,
         };
     }
+    if let (gvcp::PORT, SocketAddr::V4(device)) = (port, address) {
+        // GigE Vision cameras have no TCP port: a register read shows that the camera is there.
+        let answer = gige::reachable(device);
+        return ProbeResult {
+            id,
+            connected: answer.is_ok(),
+            latency_ms: answer.as_ref().ok().map(|latency| latency.as_millis() as u64),
+            error: answer.err(),
+        };
+    }
     let started = Instant::now();
     match TcpStream::connect_timeout(&address, PROBE_TIMEOUT) {
         Ok(_) => ProbeResult {
@@ -1006,6 +1020,8 @@ pub fn run() {
     let rangefinder = Arc::new(rangefinder::Rangefinder::default());
     let rangefinder_watchdog = Arc::clone(&rangefinder);
     let rangefinder_exit = Arc::clone(&rangefinder);
+    let gige = Arc::new(gige::Gige::default());
+    let gige_exit = Arc::clone(&gige);
     let relay = Arc::new(relay::Relay::default());
     let relay_watchdog = Arc::clone(&relay);
     tauri::Builder::default()
@@ -1015,6 +1031,7 @@ pub fn run() {
         .manage(Arc::new(thermal::Thermal::default()))
         .manage(rangefinder)
         .manage(relay)
+        .manage(gige)
         .manage(Arc::new(split::SplitFiles::default()))
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
@@ -1059,9 +1076,14 @@ pub fn run() {
             relay::relay_settings_save,
             discovery::discover_cameras,
             video::camera_stream_start,
+            video::gige_stream_start,
             video::camera_stream_stop,
             video::recording_start,
             video::recording_stop,
+            gige::hikrobot_apply,
+            gige::hikrobot_status,
+            gige::uce_set,
+            gige::uce_status,
             split::split_open,
             split::split_chunk,
             split::split_close,
@@ -1071,9 +1093,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running MKIS100TEST")
         .run(move |_app, event| {
-            // Continuous ranging must not outlive the app.
+            // Continuous ranging must not outlive the app, nor the video of a GigE Vision camera: the
+            // thermal module would go on sending half a gigabit a second to a closed port.
             if let tauri::RunEvent::Exit = event {
                 rangefinder_exit.stop_on_exit();
+                gige_exit.stop_on_exit();
             }
         });
 }

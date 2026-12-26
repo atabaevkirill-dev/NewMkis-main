@@ -1,10 +1,10 @@
-//! ONVIF camera discovery (WS-Discovery): a multicast Probe to 239.255.255.250:3702 from every local
-//! IPv4 interface, answers collected for a short window. Every interface is probed on purpose: the
-//! lab PC has two network cards and its default route does not face the cameras.
+//! Camera discovery: ONVIF (WS-Discovery, a multicast Probe to 239.255.255.250:3702) and GigE Vision (GVCP
+//! broadcast to port 3956), answers collected for a short window. Every local IPv4 interface is probed on
+//! purpose: the lab PC has two network cards and its default route does not face the cameras.
 //!
-//! Only ONVIF devices answer; the platform, rangefinder and relay are not found this way.
+//! Only cameras answer; the platform, rangefinder and relay are not found this way.
 
-use crate::onvif::first_text;
+use crate::{gige, gvcp, onvif::first_text};
 use serde::Serialize;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::{
@@ -17,14 +17,18 @@ use std::{
 const GROUP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 3702);
 /// Cameras answer within about a second; slow ones take longer.
 const WINDOW: Duration = Duration::from_millis(2500);
+/// GigE Vision cameras answer at once; the thermal module may miss several requests.
+const GIGE_WINDOW: Duration = Duration::from_millis(2400);
 /// Some cameras answer only one of the two device types.
 const TYPES: [&str; 2] = ["dn:NetworkVideoTransmitter", "tds:Device"];
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FoundCamera {
+    /// `rtsp` (found over ONVIF), `hikrobot`, `uce1212`, or `unknown`: a GigE Vision camera of another make.
+    pub source: &'static str,
     pub ip: String,
-    /// ONVIF (HTTP) port from the camera's service address.
+    /// ONVIF (HTTP) port from the camera's service address; the GVCP port of GigE Vision cameras.
     pub port: u16,
     pub name: String,
     pub hardware: String,
@@ -100,14 +104,29 @@ fn parse_match(xml: &str, from: Ipv4Addr, subnets: &[(Ipv4Addr, Ipv4Addr)]) -> O
     }
     let scopes = first_text(xml, "Scopes").unwrap_or_default();
     let xaddrs = first_text(xml, "XAddrs").unwrap_or_default();
-    let within = |(ip, mask): &(Ipv4Addr, Ipv4Addr)| u32::from(*ip) & u32::from(*mask) == u32::from(from) & u32::from(*mask);
     Some(FoundCamera {
+        source: "rtsp",
         ip: from.to_string(),
         port: service_port(&xaddrs, from),
         name: scope(&scopes, "name"),
         hardware: scope(&scopes, "hardware"),
-        other_subnet: !subnets.iter().any(within),
+        other_subnet: !reachable_from(from, subnets),
     })
+}
+
+fn reachable_from(camera: Ipv4Addr, subnets: &[(Ipv4Addr, Ipv4Addr)]) -> bool {
+    subnets.iter().any(|&subnet| gvcp::same_network(camera, subnet))
+}
+
+fn gige_camera(device: gvcp::Device, subnets: &[(Ipv4Addr, Ipv4Addr)]) -> FoundCamera {
+    FoundCamera {
+        source: gige::source_kind(&device.vendor, &device.model).unwrap_or("unknown"),
+        ip: device.ip.to_string(),
+        port: gvcp::PORT,
+        name: device.vendor,
+        hardware: device.model,
+        other_subnet: !reachable_from(device.ip, subnets),
+    }
 }
 
 /// Probes through one interface and returns every answer as (source, message).
@@ -137,17 +156,11 @@ fn probe_from(local: Ipv4Addr) -> std::io::Result<Vec<(Ipv4Addr, String)>> {
 }
 
 fn discover() -> Result<Vec<FoundCamera>, String> {
-    let interfaces: Vec<(Ipv4Addr, Ipv4Addr)> = if_addrs::get_if_addrs()
-        .map_err(|error| format!("сетевые интерфейсы: {error}"))?
-        .into_iter()
-        .filter_map(|interface| match interface.addr {
-            if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() && !v4.ip.is_link_local() => Some((v4.ip, v4.netmask)),
-            _ => None,
-        })
-        .collect();
+    let interfaces = gvcp::local_networks().map_err(|error| format!("сетевые интерфейсы: {error}"))?;
     if interfaces.is_empty() {
         return Err("нет сетевых интерфейсов IPv4".into());
     }
+    let gige_probes: Vec<_> = interfaces.iter().map(|&(local, _)| thread::spawn(move || (local, gvcp::discover_from(local, GIGE_WINDOW)))).collect();
     let probes: Vec<_> = interfaces.iter().map(|&(local, _)| thread::spawn(move || (local, probe_from(local)))).collect();
     let mut found = BTreeMap::new();
     for probe in probes {
@@ -164,10 +177,18 @@ fn discover() -> Result<Vec<FoundCamera>, String> {
             Err(error) => eprintln!("[discovery] {local}: {error}"),
         }
     }
+    for probe in gige_probes {
+        match probe.join() {
+            // The same address may answer over ONVIF too: what speaks GigE Vision is shown through it.
+            Ok((_, Ok(devices))) => found.extend(devices.into_iter().map(|device| (u32::from(device.ip), gige_camera(device, &interfaces)))),
+            Ok((local, Err(error))) => eprintln!("[discovery] {local}, GigE Vision: {error}"),
+            Err(_) => {}
+        }
+    }
     Ok(found.into_values().collect())
 }
 
-/// Finds ONVIF cameras on every local network; sorted by address.
+/// Finds ONVIF and GigE Vision cameras on every local network; sorted by address.
 #[tauri::command]
 pub async fn discover_cameras() -> Result<Vec<FoundCamera>, String> {
     let found = crate::run_blocking(discover).await?;
@@ -196,7 +217,7 @@ mod tests {
         let camera = parse_match(MATCH, Ipv4Addr::new(192, 168, 1, 108), &lab).unwrap();
         assert_eq!(
             camera,
-            FoundCamera { ip: "192.168.1.108".into(), port: 8080, name: "Thermal Cam".into(), hardware: "IP_Camera".into(), other_subnet: false }
+            FoundCamera { source: "rtsp", ip: "192.168.1.108".into(), port: 8080, name: "Thermal Cam".into(), hardware: "IP_Camera".into(), other_subnet: false }
         );
         // A camera still on its factory address in another subnet is reported, marked unreachable.
         assert!(parse_match(MATCH, Ipv4Addr::new(192, 168, 0, 99), &lab).unwrap().other_subnet);

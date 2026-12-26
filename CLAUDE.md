@@ -28,6 +28,8 @@ Units are swapped on the stand: other cameras and platforms appear at the same a
 | CAM 02 since 2026-12: thermal «MERCURY» (WS-Discovery hardware name), MAC ac:86:d1:40:e8:54 | `192.168.1.123` | ONVIF on 80 (password accepted), profiles 1024×768 and 640×512 H.264, path `/live?channel=0&subtype=0&proto=Onvif`; GStreamer RTSP server, clock at 1970. Its PLAY answer has `RTP-Info` without `url=` and its packets carry another SSRC than SETUP announced: both broke the stream until retina patches 2 and 3 (`vendor/retina/MKIS100TEST.md`); since then 25 fps without errors. PTZ/Imaging services advertised, zoom/focus −1…1. The Dahua radiometry call (`RadiometryManager.cgi`) answers 404: point temperatures do not work with this camera yet (its own API not looked for) |
 | CAM 02 since v0.2.5: OEM «General IP Camera», serial GD0309PAZ00156 | `192.168.1.107` | Dahua-family firmware 1.030, iRay FT640 core, radiometric: `RadiometryManager.cgi` point temperatures (30–60 ms, 0.1°). Web password differs from the ONVIF one (keychain `camera2-web`). Config: `TemperatureUnit=Centigrade`, `TempRangeMode=High`, `TemperEnable=false`, ε 0.98, 5.5 m; yet a 19–20 °C room reads 66–68 |
 | CAM 02 alternative: thermal via Beward B102S | `192.168.1.99` | RTSP `/av0_0`. Clock stuck around 2010. Relative zoom/focus only (`GetStatus` fails), every lens command answers after ≈ 1 s |
+| Hikrobot MV-CS050-10GM-PRO, serial DB2507402, firmware V4.1.5, MAC 34:bd:20:a7:62:05 | `192.168.1.50` | GigE Vision (UDP 3956), mono 2448×2048, manual lens. One program controls it at a time: with MVS connected the app gets «камера занята». 23.4 fps without losses at 1500-byte packets; Jumbo packets do not get through the lab switch although the network card is at 9014 |
+| UCE1212 thermal core behind a GST «ISE1212» Ethernet module | factory `192.168.0.2` | GigE Vision without control privilege, 1280×1024 YUYV 25 fps in 8228-byte packets only (needs a Jumbo-capable path), loses 30–60 % of the requests it gets. Not yet connected to this app: tested on a simulated module |
 | TL.0009 | `192.168.1.115:9760` | service protocol answers only on 9760 |
 | Rangefinder 3 km, 1535 nm, class 1, serial 06.2025 № 86 | `192.168.1.7:20108` | serial-to-TCP converter, no login on the data port, several clients at once; replies in 3–10 ms; gate 15–4200 m. Its web page credentials are not needed |
 | Relay X3, Pelco-D address 1, firmware 1.02 | `192.168.1.115:9762` | the TL.0009's RS-485 port: a gateway that **serves one client at a time** — a second TCP connection is not even accepted, so BtWorks (RelayX window), ProjectorOPU and this app exclude each other; close them before probing. Replies in ≈ 50 ms. Voltage ≈ 12.5 V, board temperature ≈ 22 °C |
@@ -37,7 +39,7 @@ A second Beward sits at its factory address `192.168.0.99` (another subnet, unre
 ## Run and observe
 
 - Checks, same as CI: `cd desktop && npm run check && cargo test --manifest-path src-tauri/Cargo.toml` (`npm run check` includes `npm run test:vision`: alignment by the pictures on synthetic scenes with known answers).
-- App: `cd desktop && npm run dev:native > ../../tauri-dev.log 2>&1` in the background, one instance only (Vite port 1420). Native log prefixes: `[align]` (written as `[diag] [align]`: the match found for the two pictures, every 5 s while alignment is on), `[video]`, `[onvif]`, `[discovery]`, `[record]`, `[diag]`.
+- App: `cd desktop && npm run dev:native > ../../tauri-dev.log 2>&1` in the background, one instance only (Vite port 1420). Native log prefixes: `[align]` (written as `[diag] [align]`: the match found for the two pictures, every 5 s while alignment is on), `[video]`, `[onvif]`, `[gige]` (GigE Vision cameras: start, lost frames), `[discovery]`, `[record]`, `[diag]`.
 - Vite HMR does not restart the video pipeline: restart the app after decoder or stream changes.
 - Config: `%APPDATA%\ru.oncam.cockpit\config.json`. Edit it only while the app is closed, and keep a backup. Passwords: Windows Credential Manager, `camera1.ru.oncam.cockpit` and `camera2.ru.oncam.cockpit`.
 - Installed build: per-user NSIS in `%LOCALAPPDATA%\MKIS100TEST`. Upgrade with the release `*_x64-setup.exe /S` while the app is closed, after checking its SHA-256 against the asset digest from the GitHub API.
@@ -48,7 +50,8 @@ Ignored tests in `desktop/src-tauri`, run with `cargo test --lib <name> -- --ign
 
 | Test | Environment | Effect |
 |---|---|---|
-| `real_network` | — | WS-Discovery from every interface: which ONVIF cameras answer |
+| `real_network` | — | WS-Discovery and GigE Vision discovery from every interface: which cameras answer |
+| `real_gige` | `MKIS_GIGE=hikrobot@192.168.1.50` or `uce1212@192.168.0.2`, optional `MKIS_FPS`, `MKIS_BINNING=1`, `MKIS_SECONDS` (10) | takes control of the camera, receives and encodes video, prints frame rate and gaps; run it with `--release`. Close MVS and the app first |
 | `real_camera` | `MKIS_ONVIF=camera1@192.168.1.68:80` | read-only: services, media profiles, stream URI, move spaces, call timings |
 | `real_zoom_steps` | `MKIS_ONVIF`, `MKIS_STEP=0.1`, `MKIS_COUNT=3` | **moves the zoom** forward and back: say so before running |
 | `depacketize_real_stream` | `MKIS_RTP=camera2@rtsp://192.168.1.99:554/av0_0` | 90 s through the depacketizer, first error if any |

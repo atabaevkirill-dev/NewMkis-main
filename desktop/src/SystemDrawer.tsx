@@ -29,7 +29,7 @@ import {
   validateModuleDraft,
   type ModuleDraft,
 } from "./config";
-import { moduleKinds, rangefinderSelfTestRecord, relayPollRecord, selfTestRecord, tcpRecord, testKey } from "./report";
+import { moduleKinds, reachCheck, rangefinderSelfTestRecord, relayPollRecord, selfTestRecord, tcpRecord, testKey } from "./report";
 import { Countdown, NumberField, Toggle, useConfirm } from "./ui";
 import type { JogControl } from "./useJog";
 import { DpadRing } from "./DpadRing";
@@ -148,7 +148,7 @@ function ModuleStrip({ module, probe, setConfig, onProbeResults, notify }: {
       <code>{module.ip}:{module.port}</code>
       <span className="module-latency" title={probe?.error ?? undefined}>{linkLabel(module, probe)}</span>
       <div className="row-tools">
-        <button type="button" onClick={() => void probeNow()} disabled={probing || module.hidden} title="Проверить связь (TCP)"><RefreshCw className={probing ? "spin" : ""} /></button>
+        <button type="button" onClick={() => void probeNow()} disabled={probing || module.hidden} title={`Проверить связь (${reachCheck(module)})`}><RefreshCw className={probing ? "spin" : ""} /></button>
         <button type="button" onClick={startEdit} title="Переименовать или изменить адрес"><Pencil /></button>
         <Toggle value={!module.hidden} onChange={(enabled) => setConfig((config) => setModuleHidden(config, module.id, !enabled))} label="Включён" title={ENABLED_TITLE} />
       </div>
@@ -1035,7 +1035,7 @@ function TestsPanel({ config, setConfig, modules, testLog, onRecords, onProbeRes
     <div className="tests-panel">
       <div className="panel-head">
         <strong>Проверки</strong>
-        <span className="test-counts" title="Для протокола нужны TCP-проверки всех показанных модулей, самодиагностика поворотки и дальномера и опрос платы реле">
+        <span className="test-counts" title="Для протокола нужны проверки связи всех показанных модулей, самодиагностика поворотки и дальномера и опрос платы реле">
           <b className="pass">✓ {passed}</b> <b className="fail">✗ {failed}</b> <b>— {pending}</b>
         </span>
         <div className="spacer" />
@@ -1062,7 +1062,7 @@ function TestsPanel({ config, setConfig, modules, testLog, onRecords, onProbeRes
               <code>{module.ip}:{module.port}</code>
               <span className="test-result" title={text}>{text}</span>
               <div className="row-tools">
-                <button type="button" onClick={() => void check([module], module.id)} disabled={running !== null}>TCP</button>
+                <button type="button" onClick={() => void check([module], module.id)} disabled={running !== null}>{reachCheck(module)}</button>
                 {module.id === "platform" && (
                   <button type="button" className={armed ? "armed" : ""} onClick={() => confirm(() => void selfTest())} disabled={running !== null} title="Самодиагностика: оси придут в движение">
                     {armed ? "Оси двинутся — да?" : "Самодиагностика"}

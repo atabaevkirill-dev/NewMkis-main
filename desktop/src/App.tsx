@@ -7,7 +7,8 @@ import { discoverCameras, inTauri, loadConfig, runPlatformSelfTest, startRocking
 import { INITIAL_RANGEFINDER, SETTLE_MS, addFaults, addTarget, describeCode, formatMetres, mainTarget, rangeAnchor, rangeDisplay, rangeLabel, type RangeDisplay } from "./rangefinder";
 import { RangeReadout } from "./RangeReadout";
 import { RangeSight } from "./RangeSight";
-import { lensStep, onLensSettled } from "./lens";
+import { lensErrorText, lensStep, onLensSettled } from "./lens";
+import { controlPort, isGige } from "./gige";
 import type { BosEvent } from "./bos";
 import { CameraDrawer } from "./CameraDrawer";
 import { MAX_TITLE_LENGTH, OFF_STATS, createDefaultConfig, listModules, moduleName, profileError } from "./config";
@@ -175,7 +176,7 @@ const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, resta
       const mode = rightMouseDown.current ? "focus" : "zoom";
       radialWheel();
       show(mode === "zoom" ? `ZOOM ${direction > 0 ? "+" : "−"}` : `FOCUS ${direction > 0 ? "FAR" : "NEAR"}`);
-      lensStep(cameraRef.current, mode, direction, (error) => show(`ONVIF · ${String(error)}`));
+      lensStep(cameraRef.current, mode, direction, (error) => show(lensErrorText(cameraRef.current, error)));
     };
     pane.addEventListener("wheel", onWheel, { passive: false });
     return () => {
@@ -250,7 +251,7 @@ const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, resta
         />
       )}
       {camera.osd && (
-        <div className="camera-osd"><strong>{label}</strong><span className="fps">{video.fps !== null ? Math.round(video.fps) : "—"} FPS</span><span>ONVIF —</span></div>
+        <div className="camera-osd"><strong>{label}</strong><span className="fps">{video.fps !== null ? Math.round(video.fps) : "—"} FPS</span><span>{isGige(camera) ? "GigE" : "ONVIF —"}</span></div>
       )}
       <i className="dpad-curtain" />
       <div className="video-dpad">
@@ -284,12 +285,15 @@ const VideoPane = memo(function VideoPane({ camera, label, jog, streaming, resta
         <div className={`no-signal ${video.state}`}>
           <strong>НЕТ СИГНАЛА</strong>
           <span title={video.message || undefined}>{noSignalReason(video)}</span>
-          <code>{label} · {camera.streamAuto ? `RTSP ${camera.ip} · путь по ONVIF` : `RTSP ${camera.ip}:${camera.rtspPort}${camera.streamPath}`}</code>
+          <code>{label} · {isGige(camera) ? `GigE Vision ${camera.ip}` : camera.streamAuto ? `RTSP ${camera.ip} · путь по ONVIF` : `RTSP ${camera.ip}:${camera.rtspPort}${camera.streamPath}`}</code>
         </div>
       )}
     </div>
   );
 });
+
+/** Thermal overlays as shown: a camera without temperatures has no measuring points. */
+const shownThermal = (camera: CameraConfig) => (isGige(camera) ? { ...camera.thermal, spots: camera.thermal.spots.map((spot) => ({ ...spot, enabled: false })) } : camera.thermal);
 
 /** Full installation name next to the app name; click to edit in place. */
 function ProductTitle({ value, onChange }: { value: string; onChange: (value: string) => void }) {
@@ -378,7 +382,7 @@ function StatusBar({ config, modules, probes, video, alignment, rocking, notice,
   const camera = (id: "camera1" | "camera2", label: string, tone: string) => {
     const stats = video[id];
     const playing = stats.state === "playing";
-    const title = playing ? "Видеопоток идёт" : stats.message || probes[id]?.error || (stats.state === "connecting" ? "Подключение к потоку" : "Видеопоток не подключён");
+    const title = playing ? stats.message || "Видеопоток идёт" : stats.message || probes[id]?.error || (stats.state === "connecting" ? "Подключение к потоку" : "Видеопоток не подключён");
     return (
       <div className={`cam-status ${tone}`} title={title}>
         <i className={playing || probes[id]?.connected ? "on" : ""} />
@@ -451,7 +455,7 @@ export default function App() {
   // Operator override of «Автоподключение» for this session; unset follows the config.
   const [streamOverride, setStreamOverride] = useState<Partial<Record<CameraConfig["id"], boolean>>>({});
   const [restartKeys, setRestartKeys] = useState<Record<CameraConfig["id"], number>>({ camera1: 0, camera2: 0 });
-  /** ONVIF cameras found in the network (null until the first search ends). */
+  /** Cameras found in the network (null until the first search ends). */
   const [found, setFound] = useState<FoundCamera[] | null>(null);
   const [discovering, setDiscovering] = useState(false);
   const discovery = useRef<Promise<FoundCamera[]> | null>(null);
@@ -592,7 +596,7 @@ export default function App() {
               const filter = thermalCamera ? paletteFilter(thermalCamera.thermal.palette) : null;
               const bosCanvas = thermalCamera?.thermal.bos.enabled ? document.querySelector<HTMLCanvasElement>(`canvas.bos-canvas[data-camera="${id}"]`) : null;
               const bos = thermalCamera && bosCanvas ? { canvas: bosCanvas, opacity: thermalCamera.thermal.bos.opacity } : null;
-              const thermal = thermalCamera && latest.recording.splitThermal ? { config: thermalCamera.thermal, readings: thermalReadingsRef.current[id] } : null;
+              const thermal = thermalCamera && latest.recording.splitThermal ? { config: shownThermal(thermalCamera), readings: thermalReadingsRef.current[id] } : null;
               const overlay = latest.rangefinder.overlay;
               const shown = latest.recording.splitReticles && (overlay === "both" || overlay === id);
               const display = shown ? rangeDisplay(rangefinderRef.current, latest.rangefinder, rangingRef.current) : null;
@@ -881,12 +885,14 @@ export default function App() {
 
   /** Puts a found camera into a slot; the autosave writes it. */
   const adoptCamera = useCallback(async (id: CameraConfig["id"], camera: FoundCamera) => {
+    if (camera.source === "unknown") return;
+    if (camera.source !== "rtsp") return patchCamera(id, { source: camera.source, ip: camera.ip });
     // The fallback path belonged to the previous camera; the new one names its own over ONVIF.
-    patchCamera(id, { ip: camera.ip, onvifPort: camera.port, streamAuto: true, streamPath: "" });
+    patchCamera(id, { source: "rtsp", ip: camera.ip, onvifPort: camera.port, streamAuto: true, streamPath: "" });
   }, [patchCamera]);
 
   /**
-   * A camera that stopped answering is replaced by the one new ONVIF camera in the network, so a
+   * A camera that stopped answering is replaced by the one new camera of its kind in the network, so a
    * different thermal camera fitted to the stand connects by itself. Anything ambiguous is left to
    * the operator: several candidates, a camera in another subnet, an address that still answers.
    */
@@ -900,17 +906,17 @@ export default function App() {
     // Still there: the error is the password, the path or the stream, not the address.
     if (!list || list.some((item) => item.ip === camera.ip)) return;
     // Cameras with discovery switched off do not answer it: an address that accepts connections stays.
-    const [reach] = await probeModules([{ id, ip: camera.ip, port: camera.onvifPort }]).catch(() => []);
+    const [reach] = await probeModules([{ id, ip: camera.ip, port: controlPort(camera) }]).catch(() => []);
     if (reach?.connected) return;
-    const candidates = list.filter((item) => !item.otherSubnet && item.ip !== other.ip);
+    const candidates = list.filter((item) => item.source === camera.source && !item.otherSubnet && item.ip !== other.ip);
     if (candidates.length === 1) {
       const [next] = candidates;
-      notify(`${label}: ${camera.ip} не отвечает — подключаю найденную камеру ${next.ip} (${next.hardware || next.name || "ONVIF"})`);
+      notify(`${label}: ${camera.ip} не отвечает — подключаю найденную камеру ${next.ip} (${next.hardware || next.name || next.ip})`);
       await adoptCamera(id, next);
     } else if (candidates.length > 1) {
       notify(`${label}: ${camera.ip} не отвечает, найдено камер: ${candidates.length} — выберите нужную в настройках ${label}`, "error");
     } else {
-      const far = list.find((item) => item.otherSubnet);
+      const far = list.find((item) => item.source === camera.source && item.otherSubnet);
       if (far) notify(`${label}: камера ${far.ip} найдена в другой подсети — задайте ей адрес из сети этого ПК`, "error");
     }
   }, [adoptCamera, discover, notify]);
@@ -1141,7 +1147,7 @@ export default function App() {
       setReticles: (reticles) => setReticles(camera.id, reticles),
       linkReticles: (linked) => linkReticles(camera.id, linked),
       lens: (mode, direction) => {
-        lensStep(camera, mode, direction, (error) => notify(`ONVIF · ${String(error)}`, "error"));
+        lensStep(camera, mode, direction, (error) => notify(lensErrorText(camera, error), "error"));
         return mode === "zoom" ? `ZOOM ${direction > 0 ? "+" : "−"}` : `FOCUS ${direction > 0 ? "FAR" : "NEAR"}`;
       },
       frames: { own: size(camera.id), other: size(other) },

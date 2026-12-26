@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useRef } from "react";
 import type { CSSProperties } from "react";
-import { diagLog, inTauri, startCameraStream } from "./api";
+import { diagLog, hikrobotApply, inTauri, startCameraStream } from "./api";
 import type { BosEvent, BosRequest, BosResponse, BosSettings } from "./bos";
 import { OFF_STATS } from "./config";
 import type { Box } from "./frame";
@@ -21,7 +21,7 @@ const STATS_MS = 1000;
 const NO_SIGNAL_MS = 2000;
 
 /**
- * Renders one camera stream. Encoded H.264/H.265 frames arrive from the native RTSP client and are
+ * Renders one camera stream. Encoded H.264/H.265 frames arrive from the native RTSP or GigE Vision client and are
  * decoded by WebCodecs (hardware decoder when available) straight onto the canvas.
  */
 export const VideoSurface = memo(function VideoSurface({ camera, active, restartKey, onStats, onCanvas, palette = "camera", bos = null, bosCapture = 0, onBos, crop = null }: {
@@ -55,7 +55,11 @@ export const VideoSurface = memo(function VideoSurface({ camera, active, restart
   onStatsRef.current = onStats;
   const onCanvasRef = useRef(onCanvas);
   onCanvasRef.current = onCanvas;
-  const { id, ip, rtspPort, onvifPort, username, streamPath, streamAuto, flipX, flipY } = camera;
+  const { id, source, ip, rtspPort, onvifPort, username, streamPath, streamAuto, flipX, flipY } = camera;
+  // Changes the size of the picture, so it needs a new stream; the other Hikrobot settings apply to the running one.
+  const binning = source === "hikrobot" && camera.hikrobot.binning;
+  const liveSettings = source === "hikrobot" ? JSON.stringify(camera.hikrobot) : null;
+  const appliedSettings = useRef<string | null>(null);
   const lut = useMemo(() => paletteLut(palette), [palette]);
   // Read by the worker feed for every frame, so a settings change never restarts BOS.
   const bosSettingsRef = useRef<BosSettings | null>(null);
@@ -265,6 +269,7 @@ export const VideoSurface = memo(function VideoSurface({ camera, active, restart
       maxHeld = Math.max(maxHeld, submitted - output);
     };
 
+    appliedSettings.current = liveSettings;
     const stream = startCameraStream(camera, (event) => {
       if (disposed) return;
       if (event.kind === "frame") decode(event);
@@ -316,7 +321,17 @@ export const VideoSurface = memo(function VideoSurface({ camera, active, restart
       report(OFF_STATS);
     };
     // Only the connection fields reopen the stream; reticle or OSD edits must not.
-  }, [active, restartKey, id, ip, rtspPort, onvifPort, username, streamPath, streamAuto]);
+  }, [active, restartKey, id, source, binning, ip, rtspPort, onvifPort, username, streamPath, streamAuto]);
+
+  useEffect(() => {
+    if (!active || liveSettings === null || liveSettings === appliedSettings.current) return;
+    // A slider being dragged sends its last value, not every step.
+    const timer = window.setTimeout(() => {
+      appliedSettings.current = liveSettings;
+      hikrobotApply(id, JSON.parse(liveSettings)).catch((error) => diagLog(`окно ${ip}: настройки камеры: ${String(error)}`));
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [active, id, ip, liveSettings]);
 
   return (
     <>

@@ -101,12 +101,13 @@ export interface ReportModel {
   verdict: "ok" | "fail" | "incomplete";
 }
 
-const TCP_CHECK = "Сетевая доступность (TCP)";
+/** How the reachability of a module is checked: GigE Vision cameras have no TCP port and answer over GVCP. */
+export const reachCheck = (module: ModuleView) => (module.protocol.startsWith("GigE") ? "GVCP" : "TCP");
 
 const formatTime = (iso: string) =>
   new Date(iso).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
-/** Every visible module needs a TCP check; the platform, the rangefinder and the relay board also their own checks. */
+/** Every visible module needs a reachability check; the platform, the rangefinder and the relay board also their own checks. */
 export function buildReport(
   config: AppConfig,
   modules: ModuleView[],
@@ -124,7 +125,7 @@ export function buildReport(
         name: module.name,
         kind: `${KIND_LABELS[module.kind]} · ${module.protocol}`,
         address: `${module.ip}:${module.port}`,
-        check: kind === "tcp" ? TCP_CHECK : SELF_TESTS[module.id],
+        check: kind === "tcp" ? `Сетевая доступность (${reachCheck(module)})` : SELF_TESTS[module.id],
         status: record ? (record.ok ? "pass" : "fail") : "pending",
         detail: record?.detail ?? "проверка не выполнялась",
         time: record ? formatTime(record.at) : "—",

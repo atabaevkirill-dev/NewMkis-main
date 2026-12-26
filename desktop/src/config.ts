@@ -13,10 +13,11 @@ import type {
 } from "./types";
 import { BOS_LIMITS, BOS_REFERENCES, BOS_VIEWS } from "./bos";
 import { normalizeCrop, normalizeGuides } from "./frame";
+import { CAMERA_SOURCES, HIKROBOT_LIMITS, cameraProtocol, controlPort, defaultHikrobot, isGige } from "./gige";
 import { normalizeOverlay } from "./overlay";
 import { PALETTES, defaultThermal } from "./thermal";
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export const OFF_STATS: VideoStats = { state: "off", fps: null, width: null, height: null, message: "", dropped: 0, live: false };
 export const MAX_CUSTOM_MODULES = 24;
@@ -111,7 +112,7 @@ export function defaultReticles(): ReticleConfig[] {
 
 export function createDefaultConfig(): AppConfig {
   const camera = (id: CameraConfig["id"], name: string, ip: string, streamPath: string, profile: string): CameraConfig => ({
-    id, name, ip, onvifPort: 80, rtspPort: 554, streamAuto: true, streamPath, username: "admin", profile, autoConnect: true, osd: false, flipX: false, flipY: false, crop: { width: 1, height: 1 }, zoomStepPercent: 0.1, focusStepPercent: 2, reticles: defaultReticles(),
+    id, name, source: "rtsp", hikrobot: defaultHikrobot(), ip, onvifPort: 80, rtspPort: 554, streamAuto: true, streamPath, username: "admin", profile, autoConnect: true, osd: false, flipX: false, flipY: false, crop: { width: 1, height: 1 }, zoomStepPercent: 0.1, focusStepPercent: 2, reticles: defaultReticles(),
     // Measuring points and frame extremes are on by default only for the thermal camera.
     thermal: defaultThermal(id === "camera2"),
   });
@@ -232,6 +233,13 @@ function normalizeCamera(defaults: CameraConfig, stored: unknown): CameraConfig 
   return {
     ...camera,
     id: defaults.id,
+    source: CAMERA_SOURCES.some((source) => source.value === camera.source) ? camera.source : defaults.source,
+    hikrobot: {
+      ...camera.hikrobot,
+      exposureUs: Math.round(clamp(camera.hikrobot.exposureUs, HIKROBOT_LIMITS.exposureUs)),
+      gainDb: clamp(camera.hikrobot.gainDb, HIKROBOT_LIMITS.gainDb),
+      fps: clamp(camera.hikrobot.fps, HIKROBOT_LIMITS.fps),
+    },
     crop: normalizeCrop(isRecord(stored) ? stored.crop : undefined),
     zoomStepPercent: clamp(camera.zoomStepPercent, LENS_STEP_LIMITS),
     focusStepPercent: clamp(camera.focusStepPercent, LENS_STEP_LIMITS),
@@ -338,8 +346,8 @@ export function listModules(config: AppConfig): ModuleView[] {
   const [camera1, camera2] = config.cameras;
   const name = (id: string) => moduleName(config, id);
   const builtins: DeviceModule[] = [
-    { id: "camera1", name: name("camera1"), kind: "camera", ip: camera1.ip, port: camera1.onvifPort, protocol: "ONVIF / RTSP" },
-    { id: "camera2", name: name("camera2"), kind: "camera", ip: camera2.ip, port: camera2.onvifPort, protocol: "ONVIF / RTSP" },
+    { id: "camera1", name: name("camera1"), kind: "camera", ip: camera1.ip, port: controlPort(camera1), protocol: cameraProtocol(camera1) },
+    { id: "camera2", name: name("camera2"), kind: "camera", ip: camera2.ip, port: controlPort(camera2), protocol: cameraProtocol(camera2) },
     { id: "platform", name: name("platform"), kind: "platform", ip: config.platformIp, port: config.platformPort, protocol: "SERVICE $…#" },
     { id: "rangefinder", name: name("rangefinder"), kind: "rangefinder", ip: config.rangefinderIp, port: config.rangefinderPort, protocol: "TCP" },
     { id: "relay", name: name("relay"), kind: "relay", ip: config.relayIp, port: config.relayPort, protocol: "TCP · Pelco-D" },
@@ -388,7 +396,8 @@ export function saveModule(config: AppConfig, id: string | null, draft: ModuleDr
     case "camera2": {
       const index = id === "camera1" ? 0 : 1;
       const cameras = [...config.cameras] as [CameraConfig, CameraConfig];
-      cameras[index] = { ...cameras[index], ip, onvifPort: port };
+      // The control port of GigE Vision is fixed: the ONVIF port stays for the day an IP camera is back.
+      cameras[index] = isGige(cameras[index]) ? { ...cameras[index], ip } : { ...cameras[index], ip, onvifPort: port };
       return { ...config, cameras, moduleNames: renameBuiltin(config, id, name) };
     }
     case "platform":

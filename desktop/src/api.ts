@@ -2,7 +2,8 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { createDefaultConfig, migrateConfig, moduleName } from "./config";
-import type { AppConfig, CameraConfig, FoundCamera, MeasureParams, ProbeResult, ProbeTarget, RangeTarget, RangefinderEvent, RangefinderInfo, RangefinderSelfTest, RangefinderTargetMode, RecordingEvent, RelayInfo, RelaySettings, RelayStatus, RelayWriteResult, RockingEvent, RockingProfile, StreamEvent } from "./types";
+import { isGige, nativeSource } from "./gige";
+import type { AppConfig, CameraConfig, CoreSetting, CoreStatus, FoundCamera, HikrobotSettings, HikrobotStatus, MeasureParams, ProbeResult, ProbeTarget, RangeTarget, RangefinderEvent, RangefinderInfo, RangefinderSelfTest, RangefinderTargetMode, RecordingEvent, RelayInfo, RelaySettings, RelayStatus, RelayWriteResult, RockingEvent, RockingProfile, StreamEvent } from "./types";
 
 export type JogDirection = "left" | "right" | "up" | "down" | "upLeft" | "upRight" | "downLeft" | "downRight";
 
@@ -182,15 +183,15 @@ function parseStreamMessage(buffer: ArrayBuffer): StreamEvent | null {
   return null;
 }
 
-/** ONVIF cameras answering WS-Discovery on every local network, sorted by address (about 2.5 s). */
+/** ONVIF and GigE Vision cameras answering on every local network, sorted by address (about 2.5 s). */
 export async function discoverCameras(): Promise<FoundCamera[]> {
   if (!inTauri()) return [];
   return invoke<FoundCamera[]>("discover_cameras");
 }
 
 /**
- * Opens the camera's RTSP stream on the native side (password comes from the keychain there) and
- * delivers encoded frames. The returned function stops exactly this stream, even if called early.
+ * Opens the camera's stream on the native side (RTSP with the password from the keychain there, or GigE
+ * Vision encoded to H.264 there) and delivers encoded frames. The returned function stops exactly this stream, even if called early.
  */
 export function startCameraStream(camera: CameraConfig, onEvent: (event: StreamEvent) => void): { started: Promise<void>; stop: () => void } {
   if (!inTauri()) return { started: Promise.reject(new Error(BROWSER_MODE)), stop: () => undefined };
@@ -199,15 +200,40 @@ export function startCameraStream(camera: CameraConfig, onEvent: (event: StreamE
     const event = parseStreamMessage(buffer);
     if (event) onEvent(event);
   });
-  const started = invoke<void>("camera_stream_start", {
-    cameraId: camera.id, ip: camera.ip, port: camera.rtspPort, onvifPort: camera.onvifPort, auto: camera.streamAuto,
-    username: camera.username, path: camera.streamPath, token, channel,
-  });
+  const started = isGige(camera)
+    ? invoke<void>("gige_stream_start", { cameraId: camera.id, ip: camera.ip, source: nativeSource(camera), token, channel })
+    : invoke<void>("camera_stream_start", {
+        cameraId: camera.id, ip: camera.ip, port: camera.rtspPort, onvifPort: camera.onvifPort, auto: camera.streamAuto,
+        username: camera.username, path: camera.streamPath, token, channel,
+      });
   const stop = () => {
     // Wait for the start to land first, otherwise the stop could arrive before the task exists.
     void started.catch(() => undefined).then(() => invoke("camera_stream_stop", { cameraId: camera.id, token })).catch(() => undefined);
   };
   return { started, stop };
+}
+
+/** Exposure, gain and frame rate for the running stream of a Hikrobot camera; `false` when it is not running. */
+export async function hikrobotApply(cameraId: CameraConfig["id"], settings: HikrobotSettings): Promise<boolean> {
+  if (!inTauri()) return false;
+  return invoke<boolean>("hikrobot_apply", { cameraId, settings });
+}
+
+/** Reads the camera's present values; works beside the running stream. */
+export async function hikrobotStatus(ip: string): Promise<HikrobotStatus> {
+  if (!inTauri()) throw new Error(BROWSER_MODE);
+  return invoke<HikrobotStatus>("hikrobot_status", { ip });
+}
+
+/** One setting of the UCE1212 thermal core; resolves when its Ethernet module has confirmed it. */
+export async function uceSet(ip: string, setting: CoreSetting, value: number): Promise<void> {
+  if (!inTauri()) throw new Error(BROWSER_MODE);
+  await invoke("uce_set", { ip, setting, value });
+}
+
+export async function uceStatus(ip: string): Promise<CoreStatus> {
+  if (!inTauri()) throw new Error(BROWSER_MODE);
+  return invoke<CoreStatus>("uce_status", { ip });
 }
 
 /**

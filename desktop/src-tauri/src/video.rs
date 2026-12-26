@@ -1,18 +1,28 @@
-//! RTSP video: the native side receives H.264/H.265 access units and forwards them unchanged;
-//! the webview decodes them with WebCodecs (software decoder: the hardware one released frames in
-//! bursts with 150–240 ms stalls; no FFmpeg).
+//! Camera video. RTSP: the native side receives H.264/H.265 access units and forwards them unchanged.
+//! GigE Vision (Hikrobot, UCE1212): raw pictures received by `gige` are encoded to H.264 and go the same
+//! way. The webview decodes everything with WebCodecs (software decoder: the hardware one released frames
+//! in bursts with 150–240 ms stalls; no FFmpeg).
 //!
 //! Binary messages sent over the channel:
 //! - `1` config: `u16 codedW, u16 codedH, u16 width, u16 height, u8 codecLen, codec, description`
 //! - `2` frame: `u8 flags (bit 0 = key frame), i64 timestamp µs, access unit (4-byte length NALs)`
 //! - `3` state: `u8 state (0 connecting, 1 playing, 2 error), UTF-8 message`
 
+use crate::gige::{self, Gige};
 use crate::onvif::{resolve_stream, Lens, ResolveError};
 use crate::record::{CameraRecorder, RecordSettings, RecordingEvent, Source};
 use futures::StreamExt;
 use retina::client::{Credentials, PlayOptions, Session, SessionGroup, SessionOptions, SetupOptions};
 use retina::codec::{CodecItem, FrameFormat, ParametersRef, VideoParameters};
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, sync::Mutex, time::Duration};
+use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
 use tauri::{
     async_runtime::JoinHandle,
     ipc::{Channel, InvokeResponseBody},
@@ -65,13 +75,44 @@ enum Target {
     Onvif { ip: String, onvif: SocketAddr, fallback: Option<Url> },
 }
 
-/// Everything a stream task needs besides the UI channel.
+/// What the decoder and an MP4 file need to know about the video, whichever client received it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct VideoFormat {
+    pub coded: (u32, u32),
+    pub size: (u32, u32),
+    /// RFC 6381 name, e.g. `avc1.42C033`.
+    pub codec: String,
+    /// `avcC` / `hvcC` contents.
+    pub description: Vec<u8>,
+    /// MP4 sample entry; an error only prevents recording.
+    pub sample_entry: Result<Vec<u8>, String>,
+}
+
+impl From<&VideoParameters> for VideoFormat {
+    fn from(params: &VideoParameters) -> Self {
+        Self {
+            coded: params.coded_pixel_dimensions(),
+            size: params.pixel_dimensions(),
+            codec: params.rfc6381_codec().to_string(),
+            description: params.extra_data().to_vec(),
+            sample_entry: params.mp4_sample_entry().build().map_err(|error| error.to_string()),
+        }
+    }
+}
+
+/// Records one camera as the operator asks and tells the UI about it.
+struct RecordingSink {
+    camera_id: String,
+    recording: Arc<Mutex<Option<RecordSettings>>>,
+    app: AppHandle,
+}
+
+/// Everything an RTSP stream task needs besides the UI channel.
 struct StreamContext {
     camera_id: String,
     target: Target,
     creds: Option<Credentials>,
-    recording: Arc<Mutex<Option<RecordSettings>>>,
-    app: AppHandle,
+    sink: RecordingSink,
     lens: Arc<Lens>,
 }
 
@@ -82,7 +123,7 @@ enum Unlocated {
     Retry(String),
 }
 
-impl StreamContext {
+impl RecordingSink {
     fn emit(&self, event: RecordingEvent) {
         if let Some(message) = &event.message {
             eprintln!("[record] {}: {message}", self.camera_id);
@@ -91,7 +132,7 @@ impl StreamContext {
     }
 
     /// Starts, keeps or stops this camera's recorder so it matches the current request.
-    fn sync_recorder(&self, recorder: &mut Option<CameraRecorder>, url: &Url, clock_rate: u32) {
+    fn sync_recorder(&self, recorder: &mut Option<CameraRecorder>, url: &str, clock_rate: u32) {
         let wanted = crate::lock(&self.recording).clone().filter(|settings| settings.includes(&self.camera_id));
         if recorder.as_ref().map(|current| &current.settings) == wanted.as_ref() {
             return;
@@ -191,11 +232,10 @@ fn send_state(channel: &Channel<InvokeResponseBody>, state: u8, message: &str) -
     send(channel, bytes)
 }
 
-pub(crate) fn config_message(params: &VideoParameters) -> Vec<u8> {
-    let (coded_width, coded_height) = params.coded_pixel_dimensions();
-    let (width, height) = params.pixel_dimensions();
-    let codec = params.rfc6381_codec().as_bytes();
-    let description = params.extra_data();
+fn config_message(format: &VideoFormat) -> Vec<u8> {
+    let ((coded_width, coded_height), (width, height)) = (format.coded, format.size);
+    let codec = format.codec.as_bytes();
+    let description = &format.description;
     let mut bytes = Vec::with_capacity(10 + codec.len() + description.len());
     bytes.push(MSG_CONFIG);
     for value in [coded_width, coded_height, width, height] {
@@ -207,7 +247,7 @@ pub(crate) fn config_message(params: &VideoParameters) -> Vec<u8> {
     bytes
 }
 
-pub(crate) fn frame_message(key: bool, timestamp_us: i64, data: &[u8]) -> Vec<u8> {
+fn frame_message(key: bool, timestamp_us: i64, data: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(10 + data.len());
     bytes.push(MSG_FRAME);
     bytes.push(u8::from(key));
@@ -232,7 +272,7 @@ impl FrameTiming {
         Self { window: std::time::Instant::now(), last: None, frames: 0, max_gap: Duration::ZERO, max_send: Duration::ZERO, max_bytes: 0 }
     }
 
-    fn frame(&mut self, url: &Url, bytes: usize, send: Duration) {
+    fn frame(&mut self, camera: &str, bytes: usize, send: Duration) {
         let now = std::time::Instant::now();
         if let Some(last) = self.last {
             self.max_gap = self.max_gap.max(now - last);
@@ -247,7 +287,7 @@ impl FrameTiming {
         } else if elapsed >= Duration::from_secs(5) {
             eprintln!(
                 "[diag] {}: приход {:.1} к/с, макс. пауза {} мс, макс. кадр {} КБ, макс. передача в окно {} мс",
-                url.host_str().unwrap_or("?"),
+                camera,
                 f64::from(self.frames) / elapsed.as_secs_f64(),
                 self.max_gap.as_millis(),
                 self.max_bytes / 1024,
@@ -301,7 +341,7 @@ async fn play(
     let clock_rate = demuxed.streams()[index].clock_rate_hz();
 
     let mut timing = FrameTiming::new();
-    let mut configured = false;
+    let mut format: Option<VideoFormat> = None;
     let mut playing = false;
     loop {
         let item = tokio::time::timeout(STALL_TIMEOUT, demuxed.next())
@@ -313,11 +353,12 @@ async fn play(
             Some(Ok(CodecItem::VideoFrame(frame))) => frame,
             Some(Ok(_)) => continue,
         };
-        if !configured || frame.has_new_parameters() {
+        if format.is_none() || frame.has_new_parameters() {
             match demuxed.streams()[frame.stream_id()].parameters() {
                 Some(ParametersRef::Video(params)) => {
-                    send(channel, config_message(params))?;
-                    configured = true;
+                    let current = VideoFormat::from(params);
+                    send(channel, config_message(&current))?;
+                    format = Some(current);
                 }
                 _ => continue,
             }
@@ -335,12 +376,12 @@ async fn play(
         let timestamp_us = (frame.timestamp().elapsed_secs() * 1_000_000.0) as i64;
         let sending = std::time::Instant::now();
         send(channel, frame_message(key, timestamp_us, frame.data()))?;
-        timing.frame(url, frame.data().len(), sending.elapsed());
+        timing.frame(url.host_str().unwrap_or("?"), frame.data().len(), sending.elapsed());
 
-        context.sync_recorder(recorder, url, clock_rate);
-        if let (Some(active), Some(ParametersRef::Video(params))) = (recorder.as_mut(), demuxed.streams()[frame.stream_id()].parameters()) {
-            if let Some(event) = active.push(params, key, frame.timestamp().elapsed(), frame.data()) {
-                context.emit(event);
+        context.sink.sync_recorder(recorder, url.as_str(), clock_rate);
+        if let (Some(active), Some(format)) = (recorder.as_mut(), &format) {
+            if let Some(event) = active.push(format, key, frame.timestamp().elapsed(), frame.data()) {
+                context.sink.emit(event);
             }
         }
     }
@@ -378,7 +419,7 @@ async fn run(context: StreamContext, channel: Channel<InvokeResponseBody>) {
         let mut recorder = None;
         let result = play(&context, &url, &note, &channel, &mut recorder).await;
         if let Some(active) = recorder.take() {
-            context.emit(active.finish());
+            context.sink.emit(active.finish());
         }
         let message = match result {
             Ok(()) => "камера завершила поток".to_string(),
@@ -397,6 +438,128 @@ async fn run(context: StreamContext, channel: Channel<InvokeResponseBody>) {
         }
         tokio::time::sleep(RETRY_DELAY).await;
     }
+}
+
+/// Ticks per second of the timestamps in recordings of GigE Vision cameras.
+const GIGE_CLOCK_RATE: u32 = 90_000;
+
+/// Where the pictures of one GigE Vision session go: the webview and the recorder.
+struct GigeOutput {
+    channel: Channel<InvokeResponseBody>,
+    sink: RecordingSink,
+    recorder: Option<CameraRecorder>,
+    ip: Ipv4Addr,
+    url: String,
+    format: Option<VideoFormat>,
+    timing: FrameTiming,
+}
+
+impl gige::Output for GigeOutput {
+    fn status(&mut self, playing: bool, message: &str) -> Result<(), String> {
+        send_state(&self.channel, if playing { STATE_PLAYING } else { STATE_CONNECTING }, message)
+    }
+
+    fn frame(&mut self, format: &VideoFormat, key: bool, at: Duration, data: &[u8]) -> Result<(), String> {
+        if self.format.as_ref() != Some(format) {
+            send(&self.channel, config_message(format))?;
+            self.format = Some(format.clone());
+        }
+        let sending = std::time::Instant::now();
+        send(&self.channel, frame_message(key, at.as_micros() as i64, data))?;
+        self.timing.frame(&self.ip.to_string(), data.len(), sending.elapsed());
+        self.sink.sync_recorder(&mut self.recorder, &self.url, GIGE_CLOCK_RATE);
+        if let Some(active) = self.recorder.as_mut() {
+            let ticks = (at.as_secs_f64() * f64::from(GIGE_CLOCK_RATE)) as i64;
+            if let Some(event) = active.push(format, key, ticks, data) {
+                self.sink.emit(event);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GigeOutput {
+    /// A recording spans one session, as for RTSP.
+    fn drop(&mut self) {
+        if let Some(active) = self.recorder.take() {
+            self.sink.emit(active.finish());
+        }
+    }
+}
+
+/// Tells a session on its own thread to end when the task that waits for it is replaced or stopped.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn run_gige(
+    gige: Arc<Gige>,
+    camera_id: String,
+    device: SocketAddrV4,
+    source: gige::Source,
+    recording: Arc<Mutex<Option<RecordSettings>>>,
+    app: AppHandle,
+    channel: Channel<InvokeResponseBody>,
+) {
+    let ip = *device.ip();
+    loop {
+        if send_state(&channel, STATE_CONNECTING, "").is_err() {
+            return;
+        }
+        eprintln!("[video] gvsp://{ip}: подключение");
+        let stop = StopOnDrop(Arc::new(AtomicBool::new(false)));
+        let mut output = GigeOutput {
+            channel: channel.clone(),
+            sink: RecordingSink { camera_id: camera_id.clone(), recording: Arc::clone(&recording), app: app.clone() },
+            recorder: None,
+            ip,
+            url: format!("gvsp://{ip}"),
+            format: None,
+            timing: FrameTiming::new(),
+        };
+        let (session, slot, wanted, flag) = (Arc::clone(&gige), camera_id.clone(), source.clone(), Arc::clone(&stop.0));
+        let result = crate::run_blocking(move || session.run(&slot, device, &wanted, &flag, &mut output)).await;
+        let message = result.err().unwrap_or_else(|| "поток остановлен".into());
+        eprintln!("[video] gvsp://{ip}: {message}");
+        if send_state(&channel, STATE_ERROR, &message).is_err() {
+            return;
+        }
+        tokio::time::sleep(RETRY_DELAY).await;
+    }
+}
+
+/// Opens the video of a GigE Vision camera: a Hikrobot one or the UCE1212 thermal module.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn gige_stream_start(
+    app: AppHandle,
+    streams: State<'_, Arc<Streams>>,
+    gige: State<'_, Arc<Gige>>,
+    camera_id: String,
+    ip: String,
+    source: gige::Source,
+    token: u64,
+    channel: Channel<InvokeResponseBody>,
+) -> Result<(), String> {
+    validate_camera(&camera_id)?;
+    let device = gige::device_address(&ip)?;
+    source.validate()?;
+    gige.open(&camera_id, &source);
+    let task = tauri::async_runtime::spawn(run_gige(
+        Arc::clone(gige.inner()),
+        camera_id.clone(),
+        device,
+        source,
+        Arc::clone(&streams.recording),
+        app,
+        channel,
+    ));
+    streams.start(&camera_id, token, task);
+    Ok(())
 }
 
 /// Opens the camera's stream. With `auto` the path is asked from the camera over ONVIF (`path`, if
@@ -440,8 +603,7 @@ pub async fn camera_stream_start(
         camera_id: camera_id.clone(),
         target,
         creds,
-        recording: Arc::clone(&streams.recording),
-        app,
+        sink: RecordingSink { camera_id: camera_id.clone(), recording: Arc::clone(&streams.recording), app },
         lens: Arc::clone(lens.inner()),
     };
     let task = tauri::async_runtime::spawn(run(context, channel));
