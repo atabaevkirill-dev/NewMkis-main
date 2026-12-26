@@ -209,7 +209,8 @@ impl Drop for Running<'_> {
 
 /// A device ready to send: what the receiving side needs to know.
 struct Started {
-    packet_size: usize,
+    /// Negotiated with the camera; the thermal module's register is not to be trusted.
+    packet_size: Option<usize>,
     fps: f32,
     /// The camera can send lost packets again.
     resend: bool,
@@ -267,7 +268,7 @@ impl Gige {
                 take_control(&mut client)?;
                 start_hikrobot(&mut client, &socket, device, &model, settings)
             }
-            None => start_uce(&mut client, &socket),
+            None => start_uce(&mut client, &socket, *device.ip()),
         };
         let result = started.and_then(|started| {
             eprintln!("[gige] {}: {}", device.ip(), started.note);
@@ -319,7 +320,8 @@ fn port_of(socket: &UdpSocket) -> Result<u32, String> {
     socket.local_addr().map(|address| u32::from(address.port())).map_err(|error| format!("сокет видео: {error}"))
 }
 
-/// A datagram to the camera's video port makes a stateful firewall expect the video.
+/// A datagram to the camera's video port makes a stateful firewall expect the video. Needed before the start:
+/// Windows drops the video of a program it has no rule for.
 fn punch(socket: &UdpSocket, device: Ipv4Addr, port: Option<u16>) {
     if let Some(port) = port {
         let _ = socket.send_to(&[0], SocketAddrV4::new(device, port));
@@ -394,7 +396,7 @@ fn start_hikrobot(client: &mut Client, socket: &UdpSocket, device: SocketAddrV4,
     }
     named("запуск съёмки", client.write(hik::START, hik::START_NOW))?;
     Ok(Started {
-        packet_size: packet_size as usize,
+        packet_size: Some(packet_size as usize),
         fps,
         resend: true,
         video_port,
@@ -501,24 +503,24 @@ fn release_hikrobot(client: &mut Client) {
 
 // ---------------------------------------------------------------- UCE1212
 
-fn start_uce(client: &mut Client, socket: &UdpSocket) -> Result<Started, String> {
+fn start_uce(client: &mut Client, socket: &UdpSocket, device: Ipv4Addr) -> Result<Started, String> {
     // A running stream ignores the start command and keeps its old destination.
     named("тепловизионный модуль", client.write(hik::STOP, 1))?;
     named("порт видео", client.write(reg::STREAM_PORT, port_of(socket)?))?;
     named("адрес видео", client.write(reg::STREAM_DESTINATION, u32::from(client.local_ip())))?;
     let width = named("ширина кадра", client.read(hik::WIDTH))?;
     let height = named("высота кадра", client.read(hik::HEIGHT))?;
-    let packet_size = named("размер пакета", client.read(reg::STREAM_PACKET_SIZE))? & 0xffff;
-    if packet_size < 100 {
-        return Err(format!("модуль сообщил размер пакета {packet_size}"));
-    }
+    // Two of its registers do not tell the truth (measured on the module): the source port reads 3956 while the
+    // video comes from 3957, the packet size reads 1500 or 8228 while 8228 is always sent.
+    let video_port = Some(uce::VIDEO_PORT);
+    punch(socket, device, video_port);
     named("запуск видео", client.write(hik::START, hik::START_NOW))?;
     Ok(Started {
-        packet_size: packet_size as usize,
+        packet_size: None,
         fps: uce::FPS,
         resend: false,
-        video_port: Some(uce::VIDEO_PORT),
-        note: format!("UCE1212 · {width}×{height} · пакет {packet_size}"),
+        video_port,
+        note: format!("UCE1212 · {width}×{height}"),
     })
 }
 
@@ -748,7 +750,7 @@ fn apply_live(client: &mut Client, settings: &HikrobotSettings, started: &Starte
     set_exposure(client, settings)?;
     let (width, height) = (client.read(hik::WIDTH)?, client.read(hik::HEIGHT)?);
     let pixel = PixelLayout::from_code(client.read(hik::PIXEL_FORMAT)?).map_or(1, PixelLayout::bytes_per_pixel);
-    set_frame_rate(client, settings.fps, width as usize * height as usize * pixel, started.packet_size as u32).map(|_| ())
+    set_frame_rate(client, settings.fps, width as usize * height as usize * pixel, started.packet_size.unwrap_or(1500) as u32).map(|_| ())
 }
 
 /// Whether a device answers, and how fast.

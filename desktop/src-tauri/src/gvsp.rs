@@ -67,8 +67,10 @@ struct Block {
 }
 
 pub struct Assembler {
-    /// Negotiated size of a packet, headers included.
-    packet_size: usize,
+    /// Negotiated size of a packet, headers included; `None`: what the device says about it cannot be relied on.
+    packet_size: Option<usize>,
+    /// Picture bytes in the largest packet so far: the packet size when none was negotiated.
+    largest: usize,
     geometry: Option<Geometry>,
     open: VecDeque<Block>,
     /// Blocks up to this one are finished or given up; late packets for them are ignored.
@@ -92,9 +94,10 @@ fn after(a: u64, b: u64, extended: bool) -> bool {
 }
 
 impl Assembler {
-    /// `packet_size` is the negotiated size (stream packet size register), headers included.
-    pub fn new(packet_size: usize) -> Self {
-        Self { packet_size, geometry: None, open: VecDeque::new(), done: None, spare: Vec::new(), counters: Counters::default() }
+    /// `packet_size` is the negotiated size (stream packet size register), headers included; without it the
+    /// size is learnt from the packets.
+    pub fn new(packet_size: Option<usize>) -> Self {
+        Self { packet_size, largest: 0, geometry: None, open: VecDeque::new(), done: None, spare: Vec::new(), counters: Counters::default() }
     }
 
     /// Gives a used picture buffer back, so 5 MB are not allocated for every frame.
@@ -114,7 +117,11 @@ impl Assembler {
 
     fn begin(&mut self, id: u64, geometry: Geometry, extended: bool) {
         let size = geometry.bytes();
-        let chunk = self.packet_size.saturating_sub(if extended { EXTENDED_HEADERS } else { HEADERS }).max(1);
+        let chunk = match self.packet_size {
+            Some(size) => size.saturating_sub(if extended { EXTENDED_HEADERS } else { HEADERS }),
+            None => self.largest,
+        }
+        .max(1);
         let packets = size.div_ceil(chunk);
         let mut pixels = self.spare.pop().unwrap_or_default();
         pixels.resize(size, 0);
@@ -145,11 +152,21 @@ impl Assembler {
             (u64::from(u16::from_be_bytes([packet[2], packet[3]])), (be32(packet, 4) & 0x00ff_ffff) as usize, 8)
         };
         // Block 0 is the test packet of the packet size negotiation.
-        if id == 0 || self.done.is_some_and(|done| !after(id, done, extended)) {
+        if id == 0 {
+            return None;
+        }
+        let data = &packet[header..];
+        if self.packet_size.is_none() && kind == PAYLOAD && data.len() > self.largest {
+            // Only the last packet of a picture is shorter than the others: pictures laid out for less are wrong.
+            self.largest = data.len();
+            while !self.open.is_empty() {
+                self.give_up();
+            }
+        }
+        if self.done.is_some_and(|done| !after(id, done, extended)) {
             return None;
         }
         self.counters.packets += 1;
-        let data = &packet[header..];
         if kind == LEADER {
             // Payload type 1 is a picture; the high bits only announce extra data after it.
             if data.len() < 24 || u16::from_be_bytes([data[2], data[3]]) & 0x3fff != 1 {
@@ -160,6 +177,9 @@ impl Assembler {
                 return None;
             }
             self.geometry = Some(geometry);
+        }
+        if self.packet_size.is_none() && self.largest == 0 {
+            return None;
         }
         let position = match self.open.iter().position(|block| block.id == id) {
             Some(position) => position,
@@ -263,7 +283,7 @@ mod tests {
 
     #[test]
     fn pictures_come_out_whole_and_in_order() {
-        let mut assembler = Assembler::new(136);
+        let mut assembler = Assembler::new(Some(136));
         let mut missing = Vec::new();
         for block in [1, 2, 3] {
             let parts = packets(block, GEOMETRY, &picture(block as u8), 136);
@@ -276,7 +296,7 @@ mod tests {
 
     #[test]
     fn a_lost_packet_is_asked_for_and_fills_the_picture() {
-        let mut assembler = Assembler::new(136);
+        let mut assembler = Assembler::new(Some(136));
         let mut missing = Vec::new();
         let mut parts = packets(9, GEOMETRY, &picture(1), 136);
         let lost = parts.remove(2);
@@ -294,7 +314,7 @@ mod tests {
 
     #[test]
     fn damaged_pictures_are_dropped_not_shown() {
-        let mut assembler = Assembler::new(136);
+        let mut assembler = Assembler::new(Some(136));
         let mut missing = Vec::new();
         let mut parts = packets(0xffff, GEOMETRY, &picture(1), 136);
         let late = parts.remove(1);
@@ -307,7 +327,7 @@ mod tests {
 
     #[test]
     fn a_picture_without_its_leader_uses_the_known_size() {
-        let mut assembler = Assembler::new(136);
+        let mut assembler = Assembler::new(Some(136));
         let mut missing = Vec::new();
         let first = packets(1, GEOMETRY, &picture(1), 136);
         assert!(feed(&mut assembler, &first[1..], &mut missing).is_empty(), "размер ещё неизвестен");
@@ -316,8 +336,27 @@ mod tests {
     }
 
     #[test]
+    fn the_packet_size_is_learnt_when_none_was_negotiated() {
+        let mut assembler = Assembler::new(None);
+        let mut missing = Vec::new();
+        for block in [1, 2] {
+            assert_eq!(feed(&mut assembler, &packets(block, GEOMETRY, &picture(block as u8), 136), &mut missing), [picture(block as u8)]);
+        }
+        assert!(missing.is_empty());
+        assert_eq!((assembler.counters.complete, assembler.counters.incomplete), (2, 0));
+        // Joined in the middle of a picture: only its short last packet is seen.
+        let mut assembler = Assembler::new(None);
+        let first = packets(1, GEOMETRY, &picture(1), 166);
+        assert!(feed(&mut assembler, &first[..1], &mut missing).is_empty());
+        assert!(feed(&mut assembler, &first[4..], &mut missing).is_empty());
+        // The next picture was laid out for that size and is lost, the one after it is whole.
+        assert!(feed(&mut assembler, &packets(2, GEOMETRY, &picture(2), 166), &mut missing).is_empty());
+        assert_eq!(feed(&mut assembler, &packets(3, GEOMETRY, &picture(3), 166), &mut missing), [picture(3)]);
+    }
+
+    #[test]
     fn test_packets_and_errors_are_ignored() {
-        let mut assembler = Assembler::new(136);
+        let mut assembler = Assembler::new(Some(136));
         let mut missing = Vec::new();
         assert!(assembler.push(&[0; 100], &mut missing).is_none());
         assert!(assembler.push(&[0x80, 0x0c, 0, 1, 3, 0, 0, 1], &mut missing).is_none());

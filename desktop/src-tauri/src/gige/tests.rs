@@ -31,6 +31,8 @@ struct Habits {
     mtu: u32,
     /// Loses one video packet per picture on the first sending.
     loses_video: bool,
+    /// Sends packets of this size whatever its register says, as the thermal module does.
+    sends: Option<usize>,
 }
 
 struct Camera {
@@ -80,7 +82,7 @@ fn camera(values: &[(u32, u32)], texts: &[(u32, &'static str)], habits: Habits) 
                     continue;
                 }
                 let geometry = Geometry { pixel_format: state.get(hik::PIXEL_FORMAT), width: state.get(hik::WIDTH), height: state.get(hik::HEIGHT) };
-                (destination(&state), geometry, (state.get(reg::STREAM_PACKET_SIZE) & 0xffff) as usize)
+                (destination(&state), geometry, habits.sends.unwrap_or((state.get(reg::STREAM_PACKET_SIZE) & 0xffff) as usize))
             };
             let Some(target) = target else { continue };
             block = block.checked_add(1).unwrap_or(1);
@@ -195,8 +197,8 @@ fn hikrobot(habits: Habits) -> Camera {
     )
 }
 
-const HIKROBOT: Habits = Habits { needs_control: true, deaf: false, mtu: 9000, loses_video: true };
-const MODULE: Habits = Habits { needs_control: false, deaf: true, mtu: 9000, loses_video: false };
+const HIKROBOT: Habits = Habits { needs_control: true, deaf: false, mtu: 9000, loses_video: true, sends: None };
+const MODULE: Habits = Habits { needs_control: false, deaf: true, mtu: 9000, loses_video: false, sends: Some(8228) };
 
 fn settings() -> HikrobotSettings {
     HikrobotSettings { exposure_auto: false, exposure_us: 5000, gain_auto: true, gain_db: 0.0, fps: 20.0, binning: false }
@@ -324,11 +326,12 @@ fn another_make_is_refused() {
 }
 
 fn module() -> Camera {
-    camera(&[(hik::WIDTH, 320), (hik::HEIGHT, 256), (hik::PIXEL_FORMAT, hik::YUV422_YUYV), (reg::STREAM_PACKET_SIZE, 0x4000_2024)], &[], MODULE)
+    camera(&[(hik::WIDTH, 320), (hik::HEIGHT, 256), (hik::PIXEL_FORMAT, hik::YUV422_YUYV), (reg::STREAM_PACKET_SIZE, 0x4000_05dc)], &[], MODULE)
 }
 
 #[test]
 fn thermal_video_plays_from_a_module_that_loses_requests() {
+    let firewall = UdpSocket::bind((Ipv4Addr::LOCALHOST, uce::VIDEO_PORT)).unwrap();
     let module = module();
     let (gige, stop) = (Gige::default(), AtomicBool::new(false));
     let mut screen = Screen::new(8, &stop);
@@ -336,6 +339,10 @@ fn thermal_video_plays_from_a_module_that_loses_requests() {
     assert_eq!(screen.format.unwrap().size, (320, 256));
     assert!(screen.messages[0].starts_with("UCE1212 · 320×256"), "{:?}", screen.messages);
     let state = lock(&module.registers);
+    // Loopback has no firewall, so the datagram that opens it is looked for. Other tests send theirs here too.
+    let port = state.writes.iter().find(|(register, _)| *register == reg::STREAM_PORT).unwrap().1;
+    firewall.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    while u32::from(firewall.recv_from(&mut [0; 16]).expect("брандмауэр не открыт до запуска видео").1.port()) != port {}
     assert_eq!(state.writes.first(), Some(&(hik::STOP, 1)), "идущий поток сначала останавливается");
     assert_eq!(state.writes.last(), Some(&(hik::STOP, 1)), "после сеанса модуль не шлёт видео");
     assert!(state.writes.iter().all(|(register, _)| *register != reg::CONTROL_PRIVILEGE && *register != reg::STREAM_PACKET_SIZE));
